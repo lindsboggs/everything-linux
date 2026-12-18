@@ -4,15 +4,20 @@
 #include "SearchResultTableView.h"
 
 #include <QAbstractItemModel>
+#include <QAction>
 #include <QApplication>
 #include <QEvent>
 #include <QFontMetrics>
+#include <QHeaderView>
 #include <QKeyEvent>
+#include <QLineEdit>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QStyledItemDelegate>
 #include <QTextLayout>
 
+#include <algorithm>
 #include <memory>
 
 #include <re2/re2.h>
@@ -559,12 +564,34 @@ namespace {
 
     class SearchResultTextDelegate final : public QStyledItemDelegate {
     public:
-        using QStyledItemDelegate::QStyledItemDelegate;
+        explicit SearchResultTextDelegate(QObject* parent, bool labelOnly = false) : QStyledItemDelegate(parent), labelOnly_(labelOnly) {}
 
+        bool eventFilter(QObject* object, QEvent* event) override {
+            if (auto* editor = qobject_cast<QLineEdit*>(object)) {
+                if (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) {
+                    auto* key = static_cast<QKeyEvent*>(event);
+                    if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter || key->key() == Qt::Key_Escape) {
+                        key->accept();
+                        if (event->type() == QEvent::ShortcutOverride) return true;
+                        if (key->key() == Qt::Key_Escape) Q_EMIT closeEditor(editor, RevertModelCache);
+                        else { Q_EMIT commitData(editor); Q_EMIT closeEditor(editor, NoHint); }
+                        return true;
+                    }
+                }
+            }
+            return QStyledItemDelegate::eventFilter(object, event);
+        }
+        void updateEditorGeometry(QWidget* editor, const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+            if (!labelOnly_) { QStyledItemDelegate::updateEditorGeometry(editor, option, index); return; }
+            auto rect = option.rect.adjusted(4, 0, -4, -4);
+            rect.setTop(rect.bottom() - option.fontMetrics.height() - 6);
+            editor->setGeometry(rect);
+        }
         void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
         {
             QStyleOptionViewItem opt = option;
             initStyleOption(&opt, index);
+            if (labelOnly_) opt.icon = QIcon();
 
             painter->save();
 
@@ -756,8 +783,121 @@ namespace {
         }
 
     private:
+        bool labelOnly_ = false;
         mutable RegexHighlightCache regexHighlightCache_;
     };
+}
+
+QStyledItemDelegate* createResultTextDelegate(QObject* parent, bool labelOnly) {
+    return new SearchResultTextDelegate(parent, labelOnly);
+}
+
+namespace {
+    char foldAscii(char c) { return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : c; }
+
+    QByteArray foldedUtf8(const QString& text) {
+        QByteArray bytes = text.toUtf8();
+        for (char& c : bytes) c = foldAscii(c);
+        return bytes;
+    }
+
+    QString nameAt(const QAbstractItemModel* model, int row) {
+        return model->data(model->index(row, SearchResultColumn::Name), Qt::DisplayRole).toString();
+    }
+
+    // The index's compareNames() applied to the name truncated to the prefix
+    // length: <0 sorts before every name with this prefix, 0 has it, >0 after.
+    int comparePrefix(const QString& name, const QByteArray& foldedPrefix) {
+        const QByteArray bytes = name.toUtf8();
+        const qsizetype n = std::min(bytes.size(), foldedPrefix.size());
+        for (qsizetype i = 0; i < n; ++i) {
+            const auto x = static_cast<unsigned char>(foldAscii(bytes[i]));
+            const auto y = static_cast<unsigned char>(foldedPrefix[i]);
+            if (x != y) return x < y ? -1 : 1;
+        }
+        return bytes.size() < foldedPrefix.size() ? -1 : 0;
+    }
+}
+
+ResultPrefixSearch::Result ResultPrefixSearch::find(
+    const QAbstractItemModel* model, int startRow, const QString& prefix,
+    int sortColumn, Qt::SortOrder order)
+{
+    Result result;
+    const int rows = model ? model->rowCount() : 0;
+    if (rows <= 0 || prefix.isEmpty()) return result;
+    const int start = std::clamp(startRow, 0, rows - 1);
+
+    if (sortColumn == SearchResultColumn::Name) {
+        // Names with the prefix are one contiguous run [lo, hi) in either direction.
+        const QByteArray folded = foldedUtf8(prefix);
+        const int sign = order == Qt::AscendingOrder ? 1 : -1;
+        auto firstRowWhere = [&](auto&& pred) {
+            int lo = 0, hi = rows;
+            while (lo < hi) {
+                const int mid = lo + (hi - lo) / 2;
+                ++result.probes;
+                if (pred(sign * comparePrefix(nameAt(model, mid), folded))) hi = mid;
+                else lo = mid + 1;
+            }
+            return lo;
+        };
+        const int lo = firstRowWhere([](int c) { return c >= 0; });
+        const int hi = firstRowWhere([](int c) { return c > 0; });
+        if (lo < hi) {
+            const int row = start >= lo && start < hi ? start : lo; // before or past the run: wrap to lo
+            ++result.probes;
+            // Rows may lag the sort indicator while a re-sort runs off-thread.
+            if (comparePrefix(nameAt(model, row), folded) == 0) {
+                result.row = row;
+                result.binary = true;
+                return result;
+            }
+        }
+    }
+
+    // Not sorted by Name (or the sorted lookup did not hold): bounded scan only.
+    QElapsedTimer budget;
+    budget.start();
+    const int limit = std::min(rows, UnsortedScanLimit);
+    for (int i = 0; i < limit; ++i) {
+        if ((i & 31) == 31 && budget.elapsed() >= UnsortedScanBudgetMs) break;
+        const int row = (start + i) % rows;
+        ++result.probes;
+        if (nameAt(model, row).startsWith(prefix, Qt::CaseInsensitive)) {
+            result.row = row;
+            return result;
+        }
+    }
+    return result;
+}
+
+ResultPrefixSearch::Result ResultPrefixSearch::next(
+    const QAbstractItemModel* model, int currentRow, const QString& search,
+    int sortColumn, Qt::SortOrder order)
+{
+    const int rows = model ? model->rowCount() : 0;
+    if (search.isEmpty() || rows <= 0) {
+        reset();
+        return {};
+    }
+
+    // Same accumulation rules as QAbstractItemView::keyboardSearch.
+    const bool fresh = !timer_.isValid() || timer_.elapsed() > QApplication::keyboardInputInterval();
+    timer_.start();
+    bool skipRow = false;
+    if (fresh) {
+        input_ = search;
+        skipRow = currentRow >= 0;
+    } else {
+        input_ += search;
+    }
+    const bool sameKey = input_.size() > 1 && input_.count(input_.back()) == input_.size();
+    if (sameKey) skipRow = true;
+
+    int start = currentRow >= 0 && currentRow < rows ? currentRow : 0;
+    if (skipRow && currentRow >= 0) start = start + 1 < rows ? start + 1 : 0;
+    return find(model, start, sameKey ? QString(input_.front()) : input_, sortColumn, order);
 }
 
 SearchResultTableView::SearchResultTableView(QWidget* parent)
@@ -772,6 +912,95 @@ SearchResultTableView::SearchResultTableView(QWidget* parent)
         SearchResultColumn::Path,
         new SearchResultTextDelegate(this)
     );
+
+    horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(horizontalHeader(), &QWidget::customContextMenuRequested,
+            this, &SearchResultTableView::showHeaderMenu);
+}
+
+void SearchResultTableView::keyboardSearch(const QString& search)
+{
+    if (!model()) return;
+
+    const auto* header = horizontalHeader();
+    const int sortColumn = isSortingEnabled() || header->isSortIndicatorShown()
+        ? header->sortIndicatorSection() : -1;
+    const QModelIndex current = currentIndex();
+    const auto result = prefixSearch_.next(
+        model(), current.isValid() ? current.row() : -1, search,
+        sortColumn, header->sortIndicatorOrder());
+    if (result.row < 0) return;
+
+    const QModelIndex index = model()->index(result.row, current.isValid() ? current.column() : 0);
+    setCurrentIndex(index);
+    if (selectionModel()) {
+        selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    }
+    scrollTo(index);
+}
+
+QMenu* SearchResultTableView::createColumnMenu(QWidget* parent)
+{
+    auto* menu = new QMenu(tr("Columns"), parent);
+    const int columns = model() ? model()->columnCount() : 0;
+    for (int column = 0; column < columns; ++column) {
+        QString title = model()->headerData(column, Qt::Horizontal, Qt::DisplayRole).toString();
+        if (title.isEmpty()) title = tr("Column %1").arg(column + 1);
+
+        auto* action = menu->addAction(title);
+        action->setCheckable(true);
+        action->setData(column);
+        const bool hidden = isColumnHidden(column);
+        action->setChecked(!hidden);
+        // Name can never be hidden from here; it is only offered if something else hid it.
+        if (column == SearchResultColumn::Name) action->setEnabled(hidden);
+
+        connect(action, &QAction::toggled, this, [this, column](bool checked) {
+            if (!model() || column >= model()->columnCount() || isColumnHidden(column) == !checked) return;
+            if (!checked) {
+                if (column == SearchResultColumn::Name) return;
+                int visible = 0;
+                for (int c = 0; c < model()->columnCount(); ++c) visible += !isColumnHidden(c);
+                if (visible <= 1) return;
+            }
+            setColumnHidden(column, !checked);
+            if (checked && columnWidth(column) < horizontalHeader()->minimumSectionSize()) {
+                setColumnWidth(column, horizontalHeader()->defaultSectionSize());
+            }
+            Q_EMIT columnVisibilityChanged(column, !checked);
+        });
+    }
+
+    menu->addSeparator();
+    connect(menu->addAction(tr("Reset Columns to Default")), &QAction::triggered,
+            this, &SearchResultTableView::resetColumnsToDefault);
+    return menu;
+}
+
+void SearchResultTableView::resetColumnsToDefault()
+{
+    auto* header = horizontalHeader();
+    const int columns = model() ? model()->columnCount() : header->count();
+    for (int column = 0; column < columns; ++column) {
+        if (!isColumnHidden(column)) continue;
+        setColumnHidden(column, false);
+        if (columnWidth(column) < header->minimumSectionSize()) {
+            setColumnWidth(column, header->defaultSectionSize());
+        }
+        Q_EMIT columnVisibilityChanged(column, false);
+    }
+    for (int logical = 0; logical < header->count(); ++logical) {
+        const int visual = header->visualIndex(logical);
+        if (visual != logical) header->moveSection(visual, logical);
+    }
+    Q_EMIT resetColumnsRequested();
+}
+
+void SearchResultTableView::showHeaderMenu(const QPoint& pos)
+{
+    auto* menu = createColumnMenu(this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    menu->popup(horizontalHeader()->mapToGlobal(pos));
 }
 
 void SearchResultTableView::mousePressEvent(QMouseEvent* event)

@@ -11,6 +11,20 @@
 
 namespace BtrfsScannerEngine {
 
+    /*
+     * Object id for an unmounted subvolume boundary, recorded as a directory
+     * stub in its parent's namespace. Real Btrfs object ids stay far below
+     * 2^63, so the id cannot collide with an inode. It is derived from the
+     * child root id so a full scan and a live update give the stub the same
+     * identity.
+     */
+    inline constexpr quint64 kBoundaryStubIdBase = quint64(1) << 63;
+
+    constexpr quint64 boundaryStubInode(quint64 childRootId) noexcept
+    {
+        return kBoundaryStubIdBase | childRootId;
+    }
+
     struct DebugScanOptions {
         bool printMountTable = true;
         bool printRecords = true;

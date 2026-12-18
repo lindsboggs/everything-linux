@@ -1,75 +1,34 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
-
-pkgname=kerything
-pkgver=2.9.0
-pkgrel=1
-pkgdesc='Fast Linux block device file scanner and search application using trigrams'
+# Maintainer: lindsboggs <https://github.com/lindsboggs/everything-linux>
+# Builds directly from a local Git checkout via `makepkg -f`.
+pkgname=everything-linux
+pkgver=0.5.0
+pkgrel=8
+pkgdesc='Everything-style filename search for Linux, forked from Kerything'
 arch=('x86_64')
-url='https://github.com/Reikooters/kerything'
-license=('GPL-3.0-or-later')
-install='kerything.install'
-
-depends=(
-  'qt6-base' # Qt6::Widgets, Qt6::Core, Qt6::Network
-  're2' # Regular expression support for search
-  'onetbb' # TBB::tbb
-  'e2fsprogs' # ext2fs, com_err
-  'util-linux-libs' # blkid, mount
-  'systemd-libs' # libsystemd, libudev
-  'kcoreaddons' # KF6::CoreAddons
-  'ki18n' # KF6::I18n
-  'kio' # KF6::KIO*, KF6::Service
-  'kxmlgui' # KF6::XmlGui
-)
-
-makedepends=(
-  'cmake'
-  'extra-cmake-modules'
-  'pkgconf'
-  'systemd'
-)
-
-# Disable the creation of the -debug package
-# Add link time optimization
-# Stop Arch Linux from injecting its default build flags
-options=(
-  '!debug'
-  'lto'
-  '!buildflags'
-)
-
-# For release packaging, use this:
-# source=("git+${url}.git#tag=v${pkgver}")
-# sha256sums=('SKIP')
-
-# For local makepkg builds from the project directory:
+url='https://github.com/lindsboggs/everything-linux'
+license=('GPL-3.0-or-later' 'MIT')
+depends=('qt6-base' 're2' 'onetbb' 'e2fsprogs' 'util-linux-libs' 'systemd-libs' 'glib2' 'polkit')
+makedepends=('cmake' 'gcc' 'make' 'pkgconf' 'desktop-file-utils')
+optdepends=('ffmpegthumbnailer: video thumbnails' 'glycin: image thumbnails')
+# !buildflags keeps the GUI's own flags; CMakeLists.txt hardens the root daemon
+# (_FORTIFY_SOURCE=3, _GLIBCXX_ASSERTIONS, stack-clash, CET, full RELRO) itself.
+options=('!debug' '!buildflags' '!lto')
 source=()
 sha256sums=()
-
 build() {
-  # Omit `-Wp,-D_GLIBCXX_ASSERTIONS` as this security flag can significantly
-  # reduce application performance.
-  local my_flags='-march=x86-64 -mtune=generic -O2 -flto=auto -DNDEBUG -fno-plt -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -fstack-protector-strong -fstack-clash-protection -fcf-protection -fexceptions -Wp,-D_FORTIFY_SOURCE=3'
-
-  cmake -B build -S "$startdir" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_FLAGS_RELEASE="$my_flags" \
-    -DCMAKE_C_FLAGS_RELEASE="$my_flags" \
-    -DCMAKE_EXE_LINKER_FLAGS_RELEASE='-Wl,-O1,--sort-common,--as-needed' \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DKERYTHING_SYSTEMD_SYSTEM_UNIT_DIR=/usr/lib/systemd/system \
-    -DKERYTHING_WITH_KF6=ON \
-    -Wno-author
-
-  cmake --build build --parallel "$(nproc)"
+    cmake -S "$startdir" -B "$srcdir/build" \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ \
+        -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
+        -DKERYTHING_WITH_KF6=OFF \
+        -DEVERYTHING_PACKAGE_VERSION="$pkgver-$pkgrel"
+    cmake --build "$srcdir/build" --parallel 8
 }
-
+check() {
+    desktop-file-validate "$startdir/packaging/everything.desktop"
+    # tests/CMakeLists.txt gives every test QT_QPA_PLATFORM=offscreen, build-tree
+    # XDG dirs and (when available) a private D-Bus session bus.
+    ctest --test-dir "$srcdir/build" --output-on-failure
+}
 package() {
-  DESTDIR="$pkgdir" cmake --install build
-
-  # Create kerything group if it does not already exist
-  install -Dm644 /dev/stdin "$pkgdir/usr/lib/sysusers.d/kerything.conf" <<'EOF'
-g kerything - - -
-EOF
+    DESTDIR="$pkgdir" cmake --install "$srcdir/build"
 }

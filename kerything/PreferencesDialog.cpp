@@ -1,7 +1,9 @@
+#include <QPlainTextEdit>
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
 
 #include "PreferencesDialog.h"
+#include "AppIdentity.h"
 
 #include <algorithm>
 #include <cmath>
@@ -278,7 +280,7 @@ namespace {
         switch (reason) {
             case IndexStaleReason::LoadedFromDiskNeedsRefresh:
                 return QStringLiteral(
-                    "This index was loaded from disk and has not been refreshed since Kerything started."
+                    "This index was loaded from disk and has not been refreshed since Everything started."
                 );
 
             case IndexStaleReason::LiveUpdatesDisabled:
@@ -288,7 +290,7 @@ namespace {
 
             case IndexStaleReason::DaemonDisconnected:
                 return QStringLiteral(
-                    "The Kerything daemon disconnected while live updates should have been active, so changes may have been missed."
+                    "The Everything daemon disconnected while live updates should have been active, so changes may have been missed."
                 );
 
             case IndexStaleReason::LiveUpdateFailure:
@@ -364,7 +366,7 @@ namespace {
     QString statusExplanationForIndexSummary(const IndexSummary& summary, bool knownDevice)
     {
         if (!summary.ready) {
-            return QStringLiteral("Kerything is currently building this index.");
+            return QStringLiteral("Everything is currently building this index.");
         }
 
         if (summary.stale && summary.searchable) {
@@ -634,7 +636,7 @@ PreferencesDialog::PreferencesDialog(
       knownDevices_(knownDevices),
       indexSummaries_(indexSummaries)
 {
-    setWindowTitle(QStringLiteral("Configure Kerything"));
+    setWindowTitle(QStringLiteral("Configure Everything"));
     resize(980, 700);
 
     for (const BlockDevice& blockDevice : knownDevices_) {
@@ -844,14 +846,16 @@ void PreferencesDialog::setShowFiltersDropdown(bool enabled)
     updateApplyButtonEnabled();
 }
 
-void PreferencesDialog::setShowPreviewPane(bool enabled)
+void PreferencesDialog::setIndexVisibility(bool includeHidden, bool includeSystem)
 {
-    if (!showPreviewPaneCheckBox_) {
+    if (!includeHidden_ || !includeSystem_) {
         return;
     }
 
-    const QSignalBlocker blocker(showPreviewPaneCheckBox_);
-    showPreviewPaneCheckBox_->setChecked(enabled);
+    for (auto [check, value] : {std::pair{includeHidden_, includeHidden}, std::pair{includeSystem_, includeSystem}}) {
+        const QSignalBlocker blocker(check);
+        check->setChecked(value);
+    }
     updateApplyButtonEnabled();
 }
 
@@ -1323,7 +1327,7 @@ QWidget* PreferencesDialog::createDevicesPage()
     auto* title = new QLabel(
         QStringLiteral(
             "<h2>Devices</h2>"
-            "<p>Choose which devices Kerything indexes. Enabling a mounted device starts indexing immediately. "
+            "<p>Choose which devices Everything indexes. Enabling a mounted device starts indexing immediately. "
             "Unmounted indexing is available only for filesystems with low-level raw scanners, currently EXT4 and NTFS. "
             "Other filesystems are indexed through Linux’s mounted filesystem APIs and must be mounted to be scanned.</p>"
         ),
@@ -1411,18 +1415,18 @@ QWidget* PreferencesDialog::createDevicesPage()
     );
     saveIndexToDiskCheckBox_->setToolTip(
         QStringLiteral(
-            "Stores this device's index in your user data directory so Kerything can load it\n"
+            "Stores this device's index in your user data directory so Everything can load it\n"
             "next time without waiting for a full scan."
         )
     );
 
     refreshOnStartupCheckBox_ = new QCheckBox(
-        QStringLiteral("Refresh this device's index when Kerything starts"),
+        QStringLiteral("Refresh this device's index when Everything starts"),
         optionsGroup
     );
     refreshOnStartupCheckBox_->setToolTip(
         QStringLiteral(
-            "When enabled, Kerything performs a full scan of this device on startup.\n"
+            "When enabled, Everything performs a full scan of this device on startup.\n"
             "This occurs after loading the saved index if one is available.\n\n"
             "If saving this device's index to disk is enabled, you can disable this\n"
             "option for devices that rarely change."
@@ -1618,7 +1622,7 @@ QWidget* PreferencesDialog::createDevicesPage()
             );
             scanWhenUnmountedCheckBox_->setToolTip(
                 QStringLiteral(
-                    "Kerything can scan this filesystem while unmounted because it has a low-level\n"
+                    "Everything can scan this filesystem while unmounted because it has a low-level\n"
                     "raw scanner for this filesystem type."
                 )
             );
@@ -1630,7 +1634,7 @@ QWidget* PreferencesDialog::createDevicesPage()
             if (isBtrfsDevice(deviceId)) {
                 scanWhenUnmountedCheckBox_->setToolTip(
                     QStringLiteral(
-                        "Btrfs is indexed with a dedicated mounted Btrfs scanner so Kerything can handle\n"
+                        "Btrfs is indexed with a dedicated mounted Btrfs scanner so Everything can handle\n"
                         "subvolumes correctly. It still requires the filesystem to be mounted.\n\n"
                         "Low-level offline scanning is currently available only for EXT4 and NTFS."
                     )
@@ -1672,30 +1676,32 @@ QWidget* PreferencesDialog::createDevicesPage()
                     QStringLiteral(
                         "<qt>"
                         "<p>"
-                        "Kerything will try to keep this filesystem up to date using fanotify whenever it is mounted."
+                        "Everything will try to keep this filesystem up to date using fanotify whenever it is mounted."
                         "</p>"
                         "<p>"
-                        "For Btrfs, Kerything may create a private, read-only helper mount so it can watch "
+                        "For Btrfs, Everything may create a private, read-only helper mount so it can watch "
                         "the filesystem root reliably, even on systems where your normal mounts are subvolumes "
                         "such as <tt>/@</tt> or <tt>/@home</tt>."
                         "</p>"
                         "<p>"
-                        "This helper mount will be located under <tt>/run/kerythingd/btrfs-live</tt> and is "
-                        "used only by the Kerything daemon for change monitoring. It is mounted read-only "
+                        "This helper mount will be located under <tt>%2</tt> and is "
+                        "used only by the Everything daemon for change monitoring. It is mounted read-only "
                         "with restricted options and is not intended for browsing."
                         "</p>"
                         "<p>Discovered mounted Btrfs subvolumes:</p>"
                         "%1"
                         "</qt>"
-                    ).arg(BlockDeviceDisplayUtils::btrfsMountedSubvolumesTableHtml(knownDeviceIt.value()))
+                    ).arg(BlockDeviceDisplayUtils::btrfsMountedSubvolumesTableHtml(knownDeviceIt.value()),
+                          // The same path the daemon mounts (LiveUpdateManager).
+                          QString::fromLatin1(AppIdentity::RuntimeRoot) + QStringLiteral("/btrfs-live"))
                 );
             }
             else {
                 liveUpdatesEnabledCheckBox_->setToolTip(
                     QStringLiteral(
-                        "Kerything will try to keep this filesystem up to date using fanotify whenever it is mounted.\n"
+                        "Everything will try to keep this filesystem up to date using fanotify whenever it is mounted.\n"
                         "If the mounted filesystem or kernel driver does not support the required file-handle features,\n"
-                        "Kerything will report that live updates are unavailable or that a rescan is needed."
+                        "Everything will report that live updates are unavailable or that a rescan is needed."
                     )
                 );
             }
@@ -1838,7 +1844,7 @@ QWidget* PreferencesDialog::createIndexesPage()
     auto* title = new QLabel(
         QStringLiteral(
             "<h2>Indexes</h2>"
-            "<p>View the in-memory search indexes currently held by Kerything. "
+            "<p>View the in-memory search indexes currently held by Everything. "
             "Select an index to see storage, device, mount, and saved-index details below. "
             "You can refresh a single available index, or forget an index so its files no longer appear in search results.</p>"
         ),
@@ -2008,7 +2014,7 @@ QWidget* PreferencesDialog::createIndexesPage()
         if (forgetIndexButton_) {
             forgetIndexButton_->setEnabled(hasSelection && !deviceId.isEmpty());
             forgetIndexButton_->setToolTip(
-                QStringLiteral("Forget this in-memory index and remove its files from search results.")
+                QStringLiteral("Forget this index, remove its saved cache and disable indexing for this drive.")
             );
         }
 
@@ -2066,11 +2072,11 @@ QWidget* PreferencesDialog::createIndexesPage()
 
         const QString rescanText = knownDevice
             ? QStringLiteral(
-                "You can rescan this device later from the Devices page, or by pressing F5."
+                "You can enable this drive again on the Devices page."
             )
             : QStringLiteral(
                 "This device is not currently available. If you reconnect or mount it again, "
-                "Kerything can index it again once the device is discovered."
+                "Enable the drive on the Devices page to index it again."
             );
 
         QMessageBox confirmBox(this);
@@ -2080,7 +2086,7 @@ QWidget* PreferencesDialog::createIndexesPage()
             QStringLiteral(
                 "Forget the index for %1?\n\n"
                 "Its files will be removed from search results. "
-                "This does not delete files from disk and does not change device preferences.\n\n"
+                "Only the saved index is deleted, not your files. Indexing for this drive is disabled.\n\n"
                 "%2"
             ).arg(name, rescanText)
         );
@@ -2439,7 +2445,7 @@ QWidget* PreferencesDialog::createWindowsPage()
     auto* label = new QLabel(
         QStringLiteral(
             "<h2>Windows</h2>"
-            "<p>Configure how Kerything opens, creates, and closes search windows, including system tray behavior.</p>"
+            "<p>Configure how Everything opens, creates, and closes search windows.</p>"
         ),
         page
     );
@@ -2459,23 +2465,23 @@ QWidget* PreferencesDialog::createWindowsPage()
     auto* launchLayout = new QVBoxLayout(launchGroup);
 
     createNewWindowOnLaunchCheckBox_ = new QCheckBox(
-        QStringLiteral("Create a new window when running Kerything"),
+        QStringLiteral("Create a new window when running Everything"),
         launchGroup
     );
     createNewWindowOnLaunchCheckBox_->setChecked(preferences_.createNewWindowOnLaunch());
     createNewWindowOnLaunchCheckBox_->setToolTip(
         QStringLiteral(
-            "When enabled, launching Kerything while it is already running opens another search window.\n"
-            "When disabled, Kerything tries to present the last active window instead.\n"
-            "If windows were hidden with the tray menu, they are restored first."
+            "When enabled, launching Everything while it is already running opens another search window.\n"
+            "When disabled, Everything tries to present the last active window instead.\n"
+            "Closing the last search window quits Everything."
         )
     );
 
     auto* createNewWindowOnLaunchDescription = new QLabel(
         QStringLiteral(
-            "When enabled, launching Kerything while it is already running opens another search window. "
-            "When disabled, Kerything tries to present an existing window instead. "
-            "If windows were hidden with the tray menu, launching Kerything restores them first. "
+            "When enabled, launching Everything while it is already running opens another search window. "
+            "When disabled, Everything tries to present an existing window instead. "
+
             "Some Wayland compositors may ignore requests to raise or activate existing windows."
         ),
         launchGroup
@@ -2539,14 +2545,14 @@ QWidget* PreferencesDialog::createWindowsPage()
     );
 
     carryWindowSizeAndColumnWidthsToNewWindowsCheckBox_ = new QCheckBox(
-        QStringLiteral("Carry over window size and column widths to new windows"),
+        QStringLiteral("Carry over window size and column layout to new windows"),
         newWindowsGroup
     );
     carryWindowSizeAndColumnWidthsToNewWindowsCheckBox_->setChecked(preferences_.carryWindowSizeAndColumnWidthsToNewWindows());
     carryWindowSizeAndColumnWidthsToNewWindowsCheckBox_->setToolTip(
         QStringLiteral(
             "When enabled, File > New Window and Ctrl+N use the current window's width,\n"
-            "height, and search result column widths for the new search window."
+            "height, and search result column widths, order, and visibility for the new search window."
         )
     );
 
@@ -2568,96 +2574,6 @@ QWidget* PreferencesDialog::createWindowsPage()
 
     layout->addWidget(newWindowsGroup);
 
-    auto* trayGroup = new QGroupBox(QStringLiteral("System tray"), content);
-    auto* trayLayout = new QVBoxLayout(trayGroup);
-
-    showTrayIconCheckBox_ = new QCheckBox(
-        QStringLiteral("Show system tray icon"),
-        trayGroup
-    );
-    showTrayIconCheckBox_->setChecked(preferences_.showTrayIcon());
-    showTrayIconCheckBox_->setToolTip(
-        QStringLiteral(
-            "Show a Kerything icon in the desktop environment's system tray when available.\n"
-            "The tray menu can hide and restore all search windows, open Preferences, or quit Kerything."
-        )
-    );
-
-    closeToTrayCheckBox_ = new QCheckBox(
-        QStringLiteral("Keep running in tray when the last window is closed"),
-        trayGroup
-    );
-    closeToTrayCheckBox_->setChecked(preferences_.closeToTray());
-    closeToTrayCheckBox_->setToolTip(
-        QStringLiteral(
-            "When enabled, closing the last Kerything search window keeps the application running in the tray.\n"
-            "Closing extra search windows still closes those windows normally.\n"
-            "Use Quit from the tray menu or File menu to exit completely."
-        )
-    );
-
-    showCloseToTrayNotificationCheckBox_ = new QCheckBox(
-        QStringLiteral("Show a notification once per session when Kerything keeps running in the tray"),
-        trayGroup
-    );
-    showCloseToTrayNotificationCheckBox_->setChecked(preferences_.showCloseToTrayNotification());
-    showCloseToTrayNotificationCheckBox_->setToolTip(
-        QStringLiteral(
-            "When enabled, Kerything shows a notification once per session when the last window is closed\n"
-            "and the application continues running in the system tray."
-        )
-    );
-
-    auto* trayDescription = new QLabel(
-        QStringLiteral(
-            "Tray availability depends on your Linux desktop environment. If no system tray is available, "
-            "Kerything will close normally instead of continuing in the background."
-        ),
-        trayGroup
-    );
-    trayDescription->setWordWrap(true);
-
-    trayLayout->addWidget(showTrayIconCheckBox_);
-    trayLayout->addWidget(closeToTrayCheckBox_);
-    trayLayout->addWidget(showCloseToTrayNotificationCheckBox_);
-    trayLayout->addWidget(trayDescription);
-
-    layout->addWidget(trayGroup);
-
-    auto syncTrayOptionStates = [this]() {
-        if (!showTrayIconCheckBox_ ||
-            !closeToTrayCheckBox_ ||
-            !showCloseToTrayNotificationCheckBox_) {
-            return;
-        }
-
-        if (closeToTrayCheckBox_->isChecked() && !showTrayIconCheckBox_->isChecked()) {
-            const QSignalBlocker blocker(showTrayIconCheckBox_);
-            showTrayIconCheckBox_->setChecked(true);
-        }
-
-        showTrayIconCheckBox_->setEnabled(!closeToTrayCheckBox_->isChecked());
-        showTrayIconCheckBox_->setToolTip(
-            closeToTrayCheckBox_->isChecked()
-                ? QStringLiteral("The tray icon is required when Kerything keeps running after the last window is closed.")
-                : QStringLiteral(
-                    "Show a Kerything icon in the desktop environment's system tray when available.\n"
-                    "The tray menu can hide and restore all search windows, open Preferences, or quit Kerything."
-                )
-        );
-
-        showCloseToTrayNotificationCheckBox_->setEnabled(closeToTrayCheckBox_->isChecked());
-        showCloseToTrayNotificationCheckBox_->setToolTip(
-            closeToTrayCheckBox_->isChecked()
-                ? QStringLiteral(
-                    "When enabled, Kerything shows a notification once per session when the last window is closed\n"
-                    "and the application continues running in the system tray."
-                )
-                : QStringLiteral("This notification is only used when Kerything keeps running in the tray.")
-        );
-    };
-
-    syncTrayOptionStates();
     layout->addStretch();
 
     scrollArea->setWidget(content);
@@ -2684,47 +2600,6 @@ QWidget* PreferencesDialog::createWindowsPage()
     });
 
     connect(carryWindowSizeAndColumnWidthsToNewWindowsCheckBox_, &QCheckBox::toggled, this, [this]() {
-        updateApplyButtonEnabled();
-    });
-
-    connect(showTrayIconCheckBox_, &QCheckBox::toggled, this, [this]() {
-        updateApplyButtonEnabled();
-    });
-
-    connect(closeToTrayCheckBox_, &QCheckBox::toggled, this, [this](bool checked) {
-        if (checked && showTrayIconCheckBox_ && !showTrayIconCheckBox_->isChecked()) {
-            const QSignalBlocker blocker(showTrayIconCheckBox_);
-            showTrayIconCheckBox_->setChecked(true);
-        }
-
-        if (showTrayIconCheckBox_) {
-            showTrayIconCheckBox_->setEnabled(!checked);
-            showTrayIconCheckBox_->setToolTip(
-                checked
-                    ? QStringLiteral("The tray icon is required when Kerything keeps running after the last window is closed.")
-                    : QStringLiteral(
-                        "Show a Kerything icon in the desktop environment's system tray when available.\n"
-                        "The tray menu can hide and restore all search windows, open Preferences, or quit Kerything."
-                    )
-            );
-        }
-
-        if (showCloseToTrayNotificationCheckBox_) {
-            showCloseToTrayNotificationCheckBox_->setEnabled(checked);
-            showCloseToTrayNotificationCheckBox_->setToolTip(
-                checked
-                    ? QStringLiteral(
-                        "When enabled, Kerything shows a notification once per session when the last window is closed\n"
-                        "and the application continues running in the system tray."
-                    )
-                    : QStringLiteral("This notification is only used when Kerything keeps running in the tray.")
-            );
-        }
-
-        updateApplyButtonEnabled();
-    });
-
-    connect(showCloseToTrayNotificationCheckBox_, &QCheckBox::toggled, this, [this]() {
         updateApplyButtonEnabled();
     });
 
@@ -2782,20 +2657,6 @@ QWidget* PreferencesDialog::createUiPage()
 
     layout->addWidget(filtersGroup);
 
-    // --- Preview Pane Group ---
-    auto* previewGroup = new QGroupBox(QStringLiteral("Preview Pane"), content);
-    auto* previewLayout = new QVBoxLayout(previewGroup);
-
-    showPreviewPaneCheckBox_ = new QCheckBox(
-        QStringLiteral("Show preview pane by default"),
-        previewGroup
-    );
-    showPreviewPaneCheckBox_->setChecked(preferences_.showPreviewPane());
-
-    previewLayout->addWidget(showPreviewPaneCheckBox_);
-
-    layout->addWidget(previewGroup);
-
     auto* sortingGroup = new QGroupBox(QStringLiteral("Sorting"), content);
     auto* sortingLayout = new QVBoxLayout(sortingGroup);
 
@@ -2807,9 +2668,12 @@ QWidget* PreferencesDialog::createUiPage()
 
     defaultSortColumnComboBox_ = new QComboBox(defaultSortRow);
     defaultSortColumnComboBox_->addItem(QStringLiteral("Name"), SearchResultColumn::Name);
-    defaultSortColumnComboBox_->addItem(QStringLiteral("Path"), SearchResultColumn::Path);
+    defaultSortColumnComboBox_->addItem(QStringLiteral("Folder"), SearchResultColumn::Path);
     defaultSortColumnComboBox_->addItem(QStringLiteral("Size"), SearchResultColumn::Size);
     defaultSortColumnComboBox_->addItem(QStringLiteral("Date Modified"), SearchResultColumn::DateModified);
+
+    defaultSortColumnComboBox_->addItem("Date Created", SearchResultColumn::DateCreated);
+    defaultSortColumnComboBox_->addItem("Attributes", SearchResultColumn::Attributes);
 
     const int defaultSortColumnIndex = defaultSortColumnComboBox_->findData(preferences_.defaultSortColumn());
     defaultSortColumnComboBox_->setCurrentIndex(defaultSortColumnIndex >= 0 ? defaultSortColumnIndex : 0);
@@ -2937,12 +2801,52 @@ QWidget* PreferencesDialog::createUiPage()
     resultsLayout->addWidget(showHighlightedSearchTermsDescription);
 
     layout->addWidget(resultsGroup);
+
+    auto* historyGroup = new QGroupBox(QStringLiteral("Search history"), content);
+    auto* historyLayout = new QVBoxLayout(historyGroup);
+
+    searchHistoryEnabledCheckBox_ = new QCheckBox(QStringLiteral("Remember search history"), historyGroup);
+    searchHistoryEnabledCheckBox_->setObjectName(QStringLiteral("searchHistoryEnabled"));
+    searchHistoryEnabledCheckBox_->setChecked(preferences_.searchHistoryEnabled());
+    searchHistoryEnabledCheckBox_->setToolTip(
+        QStringLiteral("When enabled, searches you submit or act on are saved so Ctrl+Space can recall them.")
+    );
+
+    auto* historyDescription = new QLabel(
+        QStringLiteral(
+            "Off by default. The %1 most recent searches are kept in your settings file; "
+            "press Ctrl+Space in a search window to pick one."
+        ).arg(Preferences::MaxSearchHistoryEntries),
+        historyGroup
+    );
+    historyDescription->setWordWrap(true);
+
+    clearSearchHistoryButton_ = new QPushButton(QStringLiteral("Clear History"), historyGroup);
+    clearSearchHistoryButton_->setObjectName(QStringLiteral("clearSearchHistory"));
+    connect(clearSearchHistoryButton_, &QPushButton::clicked, this, [this]() {
+        // Immediate, like a file manager's "clear recent": no Apply needed.
+        preferences_.clearSearchHistory();
+    });
+
+    auto* clearHistoryRow = new QHBoxLayout();
+    clearHistoryRow->addWidget(clearSearchHistoryButton_);
+    clearHistoryRow->addStretch();
+
+    historyLayout->addWidget(searchHistoryEnabledCheckBox_);
+    historyLayout->addWidget(historyDescription);
+    historyLayout->addLayout(clearHistoryRow);
+
+    layout->addWidget(historyGroup);
     layout->addStretch();
 
     scrollArea->setWidget(content);
     pageLayout->addWidget(scrollArea, 1);
 
     connect(showFiltersDropdownCheckBox_, &QCheckBox::toggled, this, [this]() {
+        updateApplyButtonEnabled();
+    });
+
+    connect(searchHistoryEnabledCheckBox_, &QCheckBox::toggled, this, [this]() {
         updateApplyButtonEnabled();
     });
 
@@ -2981,7 +2885,7 @@ QWidget* PreferencesDialog::createAdvancedPage()
     auto* label = new QLabel(
         QStringLiteral(
             "<h2>Advanced</h2>"
-            "<p>Advanced maintenance actions and application-wide preferences for Kerything.</p>"
+            "<p>Advanced maintenance actions and application-wide preferences for Everything.</p>"
         ),
         page
     );
@@ -2997,6 +2901,28 @@ QWidget* PreferencesDialog::createAdvancedPage()
     auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
 
+    auto *indexGroup = new QGroupBox("Index exclusions",content);
+    auto *indexLayout = new QVBoxLayout(indexGroup);
+    const auto policy = preferences_.indexPolicy();
+    includeHidden_ = new QCheckBox("Include hidden files and folders",indexGroup);
+    includeSystem_ = new QCheckBox("Include system files and folders",indexGroup);
+    includeHidden_->setChecked(policy.includeHidden); includeSystem_->setChecked(policy.includeSystem);
+    excludedFolders_ = new QPlainTextEdit(policy.excludedFolders.join('\n'),indexGroup);
+    systemFolders_ = new QPlainTextEdit(policy.systemFolders.join('\n'),indexGroup);
+    excludedFolders_->setObjectName("excludedFolders"); systemFolders_->setObjectName("systemFolders");
+    includeHidden_->setObjectName("includeHidden"); includeSystem_->setObjectName("includeSystem");
+    excludedFolders_->setMaximumHeight(120); systemFolders_->setMaximumHeight(180);
+    indexLayout->addWidget(includeHidden_); indexLayout->addWidget(includeSystem_);
+    indexLayout->addWidget(new QLabel("Excluded folders: absolute paths, one per line",indexGroup));
+    indexLayout->addWidget(excludedFolders_);
+    indexLayout->addWidget(new QLabel("System folders: absolute Linux paths or volume-root-relative NTFS/FAT paths, one per line",indexGroup));
+    indexLayout->addWidget(systemFolders_);
+    auto *description = new QLabel("Exclusions hide results immediately, including descendants of hidden folders. Re-including folders shows their indexed records immediately; no refresh is needed.",indexGroup);
+    description->setWordWrap(true); indexLayout->addWidget(description);
+    for (auto *check : {includeHidden_,includeSystem_}) connect(check,&QCheckBox::toggled,this,[this] { updateApplyButtonEnabled(); });
+    for (auto *edit : {excludedFolders_,systemFolders_}) connect(edit,&QPlainTextEdit::textChanged,this,[this] { updateApplyButtonEnabled(); });
+    layout->addWidget(indexGroup);
+
     auto* liveUpdatesGroup = new QGroupBox(QStringLiteral("Live updates"), content);
     auto* liveUpdatesLayout = new QVBoxLayout(liveUpdatesGroup);
 
@@ -3007,7 +2933,7 @@ QWidget* PreferencesDialog::createAdvancedPage()
     autoRefreshLiveUpdatesCheckBox_->setChecked(preferences_.autoRefreshResultsForLiveUpdates());
     autoRefreshLiveUpdatesCheckBox_->setToolTip(
         QStringLiteral(
-            "When disabled, Kerything still keeps the internal index up to date,\n"
+            "When disabled, Everything still keeps the internal index up to date,\n"
             "but visible search results are not automatically refreshed or re-sorted\n"
             "until you search again or re-enable this option."
         )
@@ -3032,7 +2958,7 @@ QWidget* PreferencesDialog::createAdvancedPage()
 
     auto* firstRunDescription = new QLabel(
         QStringLiteral(
-            "Resetting first-run setup will make Kerything show the initial device selection "
+            "Resetting first-run setup will make Everything show the initial device selection "
             "setup again the next time it starts. Your saved device preferences are not deleted."
         ),
         firstRunGroup
@@ -3055,7 +2981,7 @@ QWidget* PreferencesDialog::createAdvancedPage()
             this,
             QStringLiteral("Reset first-run setup?"),
             QStringLiteral(
-                "Kerything will show the initial device selection setup again the next time it starts.\n\n"
+                "Everything will show the initial device selection setup again the next time it starts.\n\n"
                 "This will not delete your saved device preferences.\n\n"
                 "Do you want to continue?"
             ),
@@ -3072,7 +2998,7 @@ QWidget* PreferencesDialog::createAdvancedPage()
         QMessageBox::information(
             this,
             QStringLiteral("First-run setup reset"),
-            QStringLiteral("First-run setup has been reset and will appear again the next time Kerything starts.")
+            QStringLiteral("First-run setup has been reset and will appear again the next time Everything starts.")
         );
     });
 
@@ -3149,7 +3075,7 @@ void PreferencesDialog::populateDeviceTable()
             statusItem->setToolTip(
                 QStringLiteral(
                     "This device is mounted as fuseblk, which usually means it is using a FUSE driver such as ntfs-3g.\n\n"
-                    "Kerything can index the mounted files, but live updates are not expected to work for this mount.\n\n"
+                    "Everything can index the mounted files, but live updates are not expected to work for this mount.\n\n"
                     "For NTFS, live updates require a kernel driver such as ntfs3 or the newer kernel ntfs driver."
                 )
             );
@@ -4001,7 +3927,7 @@ void PreferencesDialog::importFilters()
         QMessageBox::warning(
             this,
             QStringLiteral("Import Filters Failed"),
-            QStringLiteral("The selected file is too large to be a Kerything filters export.")
+            QStringLiteral("The selected file is too large to be a Everything filters export.")
         );
         return;
     }
@@ -4044,7 +3970,7 @@ void PreferencesDialog::importFilters()
                 QStringLiteral(
                     "This filters file uses an unsupported format version. No changes have been made.\n\n"
                     "Supported version: %1\n\n"
-                    "If this file was exported from a newer version of Kerything, update Kerything and try again."
+                    "If this file was exported from a newer version of Everything, update Everything and try again."
                 ).arg(SearchFiltersJsonVersion)
             );
             return;
@@ -4415,9 +4341,26 @@ bool PreferencesDialog::hasChanges() const
            hasGeneralChanges();
 }
 
+IndexPolicy PreferencesDialog::editedIndexPolicy() const {
+    IndexPolicy p;
+    p.includeHidden = includeHidden_->isChecked(); p.includeSystem = includeSystem_->isChecked();
+    auto lines = [](const QString &text) {
+        QStringList result;
+        for (auto line : text.split('\n')) { line = line.trimmed(); if (!line.isEmpty()) result << QDir::cleanPath(line); }
+        result.removeDuplicates(); return result;
+    };
+    p.excludedFolders = lines(excludedFolders_->toPlainText());
+    p.systemFolders = lines(systemFolders_->toPlainText()); return p;
+}
+bool PreferencesDialog::hasIndexPolicyChanges() const {
+    if (!includeHidden_) return false;
+    auto a = editedIndexPolicy(), b = preferences_.indexPolicy();
+    return a.includeHidden != b.includeHidden || a.includeSystem != b.includeSystem ||
+        a.excludedFolders != b.excludedFolders || a.systemFolders != b.systemFolders;
+}
 bool PreferencesDialog::hasGeneralChanges() const
 {
-    bool changed = false;
+    bool changed = hasIndexPolicyChanges();
 
     if (autoRefreshLiveUpdatesCheckBox_) {
         changed = changed ||
@@ -4543,29 +4486,6 @@ bool PreferencesDialog::hasWindowChanges() const
             preferences_.carryWindowSizeAndColumnWidthsToNewWindows();
     }
 
-    const bool effectiveShowTrayIcon =
-        showTrayIconCheckBox_ &&
-        (showTrayIconCheckBox_->isChecked() ||
-         (closeToTrayCheckBox_ && closeToTrayCheckBox_->isChecked()));
-
-    if (showTrayIconCheckBox_) {
-        changed = changed ||
-            effectiveShowTrayIcon !=
-            preferences_.showTrayIcon();
-    }
-
-    if (closeToTrayCheckBox_) {
-        changed = changed ||
-            closeToTrayCheckBox_->isChecked() !=
-            preferences_.closeToTray();
-    }
-
-    if (showCloseToTrayNotificationCheckBox_) {
-        changed = changed ||
-            showCloseToTrayNotificationCheckBox_->isChecked() !=
-            preferences_.showCloseToTrayNotification();
-    }
-
     return changed;
 }
 
@@ -4615,11 +4535,12 @@ bool PreferencesDialog::hasUIChanges() const
             preferences_.showFiltersDropdown();
     }
 
-    if (showPreviewPaneCheckBox_) {
+    if (searchHistoryEnabledCheckBox_) {
         changed = changed ||
-            showPreviewPaneCheckBox_->isChecked() !=
-            preferences_.showPreviewPane();
+            searchHistoryEnabledCheckBox_->isChecked() !=
+            preferences_.searchHistoryEnabled();
     }
+
 
     return changed;
 }
@@ -4633,6 +4554,21 @@ void PreferencesDialog::updateApplyButtonEnabled()
 
 bool PreferencesDialog::applyChanges()
 {
+    if (hasIndexPolicyChanges()) {
+        auto policy = editedIndexPolicy();
+        for (const auto &path : policy.excludedFolders) {
+            if (!QDir::isAbsolutePath(path)) {
+                QMessageBox::warning(this,"Invalid exclusion","Excluded folders must be absolute paths."); return false;
+            }
+            // editedIndexPolicy() cleans paths, so "/", "//" and "/." all arrive as "/".
+            if (QDir::cleanPath(path) == QStringLiteral("/")) {
+                QMessageBox::warning(this,"Invalid exclusion",
+                    "\"/\" can't be excluded: it would hide every file on the system.\n\n"
+                    "Exclude specific folders instead, one per line.");
+                return false;
+            }
+        }
+    }
     QString filterError;
     if (!validateFilters(&filterError)) {
         QMessageBox::warning(
@@ -4655,6 +4591,11 @@ bool PreferencesDialog::applyChanges()
             ? autoRefreshLiveUpdatesCheckBox_->isChecked()
             : preferences_.autoRefreshResultsForLiveUpdates();
 
+    const bool policyChanged = hasIndexPolicyChanges();
+    if (policyChanged) {
+        preferences_.setIndexPolicy(editedIndexPolicy());
+        Q_EMIT indexPolicyApplied();
+    }
     const bool filtersChanged = hasFilterChanges();
 
     if (filtersChanged) {
@@ -4663,32 +4604,9 @@ bool PreferencesDialog::applyChanges()
         populateFilterTable();
     }
 
-    if (showPreviewPaneCheckBox_) {
-        preferences_.setShowPreviewPane(showPreviewPaneCheckBox_->isChecked());
-    }
 
     const bool uiChanged = hasUIChanges();
     const bool windowChanged = hasWindowChanges();
-
-    const bool trayPreferencesChanged =
-        (showTrayIconCheckBox_ &&
-         (showTrayIconCheckBox_->isChecked() ||
-          (closeToTrayCheckBox_ && closeToTrayCheckBox_->isChecked())) !=
-         preferences_.showTrayIcon()) ||
-        (closeToTrayCheckBox_ &&
-         closeToTrayCheckBox_->isChecked() !=
-         preferences_.closeToTray());
-
-    const bool trayShowIconEnabled =
-        showTrayIconCheckBox_
-            ? showTrayIconCheckBox_->isChecked() ||
-              (closeToTrayCheckBox_ && closeToTrayCheckBox_->isChecked())
-            : preferences_.showTrayIcon();
-
-    const bool trayCloseToTrayEnabled =
-        closeToTrayCheckBox_
-            ? closeToTrayCheckBox_->isChecked()
-            : preferences_.closeToTray();
 
     const bool searchResultHighlightingChanged =
         showHighlightedSearchTermsCheckBox_ &&
@@ -4709,16 +4627,6 @@ bool PreferencesDialog::applyChanges()
         showFiltersDropdownCheckBox_
             ? showFiltersDropdownCheckBox_->isChecked()
             : preferences_.showFiltersDropdown();
-
-    const bool showPreviewPaneChanged =
-        showPreviewPaneCheckBox_ &&
-        showPreviewPaneCheckBox_->isChecked() !=
-        preferences_.showPreviewPane();
-
-    const bool showPreviewPaneEnabled =
-        showPreviewPaneCheckBox_
-            ? showPreviewPaneCheckBox_->isChecked()
-            : preferences_.showPreviewPane();
 
     /*
      * NOTE: The following preferences are only written to in AppController, NOT from here:
@@ -4766,20 +4674,6 @@ bool PreferencesDialog::applyChanges()
                 carryWindowSizeAndColumnWidthsToNewWindowsCheckBox_->isChecked()
             );
         }
-
-        if (showTrayIconCheckBox_) {
-            preferences_.setShowTrayIcon(trayShowIconEnabled);
-        }
-
-        if (closeToTrayCheckBox_) {
-            preferences_.setCloseToTray(trayCloseToTrayEnabled);
-        }
-
-        if (showCloseToTrayNotificationCheckBox_) {
-            preferences_.setShowCloseToTrayNotification(
-                showCloseToTrayNotificationCheckBox_->isChecked()
-            );
-        }
     }
 
     if (uiChanged) {
@@ -4822,6 +4716,10 @@ bool PreferencesDialog::applyChanges()
                 showHighlightedSearchTermsCheckBox_->isChecked()
             );
         }
+
+        if (searchHistoryEnabledCheckBox_) {
+            preferences_.setSearchHistoryEnabled(searchHistoryEnabledCheckBox_->isChecked());
+        }
     }
 
     if (!deviceTable_) {
@@ -4839,14 +4737,6 @@ bool PreferencesDialog::applyChanges()
 
         if (showFiltersDropdownChanged) {
             Q_EMIT showFiltersDropdownApplied(showFiltersDropdownEnabled);
-        }
-
-        if (showPreviewPaneChanged) {
-            Q_EMIT showPreviewPaneApplied(showPreviewPaneEnabled);
-        }
-
-        if (trayPreferencesChanged) {
-            Q_EMIT trayPreferencesApplied(trayShowIconEnabled, trayCloseToTrayEnabled);
         }
 
         updateApplyButtonEnabled();
@@ -4972,14 +4862,6 @@ bool PreferencesDialog::applyChanges()
 
     if (showFiltersDropdownChanged) {
         Q_EMIT showFiltersDropdownApplied(showFiltersDropdownEnabled);
-    }
-
-    if (showPreviewPaneChanged) {
-        Q_EMIT showPreviewPaneApplied(showPreviewPaneEnabled);
-    }
-
-    if (trayPreferencesChanged) {
-        Q_EMIT trayPreferencesApplied(trayShowIconEnabled, trayCloseToTrayEnabled);
     }
 
     return true;

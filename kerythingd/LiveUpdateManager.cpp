@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #include "LiveUpdateManager.h"
+#include "AppIdentity.h"
 
 #include "FanotifyHandleResolver.h"
 #include "FilesystemConstants.h"
+#include "FileRecord.h"
+#include "scanners/BtrfsScannerEngine.h"
 
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <optional>
+#include <set>
 
 #include <QDir>
+#include <QCoreApplication>
+#include <QVariant>
 #include <QFile>
 #include <QFileInfo>
 #include <QSet>
@@ -361,20 +369,39 @@ namespace {
 
         /*
          * A Btrfs subvolume boundary looks like a directory with object id 256
-         * from the parent filesystem view. The child belongs to a different Btrfs
-         * root/subvolume namespace, but this event does not provide that child
-         * root id directly.
-         *
-         * Do not index it as an ordinary directory in the parent namespace. That
-         * would make future parent/child identity ambiguous or wrong. A rescan can
-         * discover the new root id through the tree scanner and rebuild namespace
-         * sidecars correctly.
+         * from the parent filesystem view (snapper/snap-pac snapshots, Docker
+         * and machinectl subvolumes, ...). Index it the way the full scan does
+         * for an unmounted boundary: a directory stub in the parent namespace
+         * whose id is derived from the child root id. Its contents are not
+         * indexed, exactly as in a full scan. Only when the child root id
+         * cannot be read is a rescan requested.
          */
         if (isBtrfs && looksLikeBtrfsSubvolumeRoot(child)) {
-            operation.kind = LiveUpdateOperationKind::NeedsRescan;
-            operation.reason = QStringLiteral(
-                "Btrfs subvolume boundary was created or moved; rescan required"
-            );
+            const std::optional<quint64> childRootId =
+                resolver.btrfsSubvolumeIdOfChild(
+                    entryInfo->handle,
+                    entryInfo->handleType,
+                    entryInfo->name
+                );
+
+            if (!childRootId) {
+                operation.kind = LiveUpdateOperationKind::NeedsRescan;
+                operation.reason = QStringLiteral(
+                    "Btrfs subvolume boundary was created or moved and its root id "
+                    "could not be read; rescan required"
+                );
+                return operation;
+            }
+
+            operation.fsNamespace = operation.parentFsNamespace;
+            operation.inode = BtrfsScannerEngine::boundaryStubInode(*childRootId);
+            operation.size = child.size;
+            operation.modificationTime = child.modificationTime;
+            operation.creationTime = child.creationTime;
+            operation.flags = child.flags | FileRecord_IsDir;
+            operation.flagsMask = child.flagsMask | FileRecord_IsDir;
+            operation.isDirectory = true;
+            operation.isSymlink = false;
             return operation;
         }
 
@@ -390,6 +417,9 @@ namespace {
         operation.inode = child.inode;
         operation.size = child.size;
         operation.modificationTime = child.modificationTime;
+        operation.creationTime = child.creationTime;
+        operation.flags = child.flags;
+        operation.flagsMask = child.flagsMask;
         operation.isDirectory = child.isDirectory;
         operation.isSymlink = child.isSymlink;
 
@@ -497,6 +527,9 @@ namespace {
             operation.inode = object.inode;
             operation.size = object.size;
             operation.modificationTime = object.modificationTime;
+            operation.creationTime = object.creationTime;
+            operation.flags = object.flags;
+            operation.flagsMask = object.flagsMask;
             operation.isDirectory = object.isDirectory;
             operation.isSymlink = object.isSymlink;
 
@@ -821,7 +854,8 @@ LiveUpdateManager::watchTargetsForDevice(const BlockDevice& device)
      *
      * Prefer an already-mounted top-level root when one exists. On normal
      * installations it often does not exist, so fall back to creating a private
-     * daemon-owned top-level mount under /run/kerythingd.
+     * daemon-owned top-level mount under AppIdentity::RuntimeRoot/btrfs-live
+     * (/usr/lib/everything/runtime/btrfs-live).
      */
     const BlockDeviceMountInfo* selectedMount = preferredBtrfsFanotifyMount(device);
     QString watchMountPoint;
@@ -842,6 +876,21 @@ LiveUpdateManager::watchTargetsForDevice(const BlockDevice& device)
                   << device.deviceId.toStdString()
                   << "\n";
 #endif
+    }
+    else if (isRemovableBlockDevice(device.devNode)) {
+        /*
+         * A private top-level mount would keep a removable drive's filesystem
+         * alive after the desktop unmounts it, so it could not be ejected
+         * cleanly. Only watch such drives through a top-level mount the user
+         * created themselves.
+         */
+        Q_EMIT liveUpdateStatusChanged(
+            device.deviceId,
+            LiveUpdateStatus::NotWatching,
+            QStringLiteral("live updates on a removable Btrfs drive need its top-level "
+                           "subvolume (subvolid=5) mounted")
+        );
+        return targets;
     }
     else {
         const std::optional<QString> internalMountPoint =
@@ -909,7 +958,7 @@ QString LiveUpdateManager::sanitizedMountDirectoryName(QString value)
 
 QString LiveUpdateManager::internalBtrfsTopLevelMountPointForDevice(const BlockDevice& device)
 {
-    return QStringLiteral("/run/kerythingd/btrfs-live/%1")
+    return (QString::fromLatin1(AppIdentity::RuntimeRoot)+"/btrfs-live/%1")
         .arg(sanitizedMountDirectoryName(device.deviceId));
 }
 
@@ -991,6 +1040,162 @@ bool LiveUpdateManager::isMountPoint(const QString& path)
     return false;
 }
 
+namespace {
+    namespace fs = std::filesystem;
+
+    // One /sys/class/block entry, then the devices it is built on: a dm-N
+    // (LUKS, LVM) or md device lists its backing devices in slaves/, so an
+    // encrypted or LVM volume on a USB stick counts as removable too.
+    bool isRemovableSysBlock(const fs::path& blockName, int depth, std::set<std::string>& visited)
+    {
+        constexpr int MaxSlaveDepth = 8; // dm on dm on md ... never nests this deep
+        if (blockName.empty() || depth > MaxSlaveDepth) {
+            return false;
+        }
+
+        std::error_code ec;
+        fs::path sysPath = fs::canonical(fs::path("/sys/class/block") / blockName, ec);
+        if (ec || !visited.insert(sysPath.string()).second) {
+            return false;
+        }
+
+        const fs::path slaves = sysPath / "slaves";
+        if (fs::exists(sysPath / "partition", ec)) {
+            sysPath = sysPath.parent_path();
+        }
+
+        // USB and similar hot-plug buses: USB disks usually report removable=0,
+        // so the bus path is the more reliable signal.
+        const std::string path = sysPath.string();
+        if (path.find("/usb") != std::string::npos ||
+            path.find("/firewire") != std::string::npos ||
+            path.find("/mmc_host/") != std::string::npos) {
+            return true;
+        }
+
+        QFile removable(QString::fromStdString((sysPath / "removable").string()));
+        if (removable.open(QIODevice::ReadOnly) && removable.readAll().trimmed() == "1") {
+            return true;
+        }
+
+        for (fs::directory_iterator it(slaves, ec), end; !ec && it != end; it.increment(ec)) {
+            if (isRemovableSysBlock(it->path().filename(), depth + 1, visited)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+
+bool LiveUpdateManager::isRemovableBlockDevice(const QString& devNode)
+{
+    // /dev/mapper/<name> and /dev/disk/by-*/ are symlinks; /sys/class/block
+    // only knows the kernel name (dm-3, sdb1).
+    const fs::path node(QFile::encodeName(devNode).toStdString());
+    std::error_code ec;
+    fs::path resolved = fs::canonical(node, ec);
+    const fs::path blockName = (ec ? node : resolved).filename();
+
+    std::set<std::string> visited;
+    return isRemovableSysBlock(blockName, 0, visited);
+}
+
+namespace {
+    QString unescapeMountInfoField(const QString& field)
+    {
+        // mountinfo escapes space, tab, newline and backslash as \ooo.
+        QString out;
+        out.reserve(field.size());
+
+        for (qsizetype i = 0; i < field.size(); ++i) {
+            if (field.at(i) == QLatin1Char('\\') && i + 3 < field.size() &&
+                field.at(i + 1).isDigit() && field.at(i + 2).isDigit() && field.at(i + 3).isDigit()) {
+                bool ok = false;
+                const int code = field.mid(i + 1, 3).toInt(&ok, 8);
+                if (ok) {
+                    out += QChar(code);
+                    i += 3;
+                    continue;
+                }
+            }
+
+            out += field.at(i);
+        }
+
+        return out;
+    }
+}
+
+bool LiveUpdateManager::releaseOrphanedInternalBtrfsMounts()
+{
+    if (internalBtrfsMountPoints_.isEmpty()) {
+        return false;
+    }
+
+    QFile mountInfo(QStringLiteral("/proc/self/mountinfo"));
+    if (!mountInfo.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return false;
+    }
+
+    // All mounts of one Btrfs filesystem share the superblock's major:minor in
+    // mountinfo, whichever subvolume they expose.
+    QHash<QString, int> hostMountsByDevice;
+    QHash<QString, QString> deviceByInternalMount;
+
+    QTextStream in(&mountInfo);
+    while (!in.atEnd()) {
+        const QString line = in.readLine();
+        const QStringList fields = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+
+        // id parent major:minor root mount_point ...
+        if (fields.size() < 5) {
+            continue;
+        }
+
+        const QString majorMinor = fields.at(2);
+        const QString mountPoint = QDir::cleanPath(unescapeMountInfoField(fields.at(4)));
+
+        if (internalBtrfsMountPoints_.contains(mountPoint)) {
+            deviceByInternalMount.insert(mountPoint, majorMinor);
+        }
+        else if (!AppIdentity::isPrivateMount(mountPoint)) {
+            ++hostMountsByDevice[majorMinor];
+        }
+    }
+
+    bool released = false;
+    const QList<QString> internalMounts = internalBtrfsMountPoints_.values();
+    for (const QString& internalMount : internalMounts) {
+        const auto deviceIt = deviceByInternalMount.constFind(internalMount);
+        if (deviceIt != deviceByInternalMount.cend() &&
+            hostMountsByDevice.value(deviceIt.value()) > 0) {
+            continue;
+        }
+
+        std::cout << "Btrfs live updates: last host mount gone; releasing internal mount "
+                  << internalMount.toStdString()
+                  << "\n";
+
+        QList<QString> keys;
+        for (auto it = watchersByKey_.cbegin(); it != watchersByKey_.cend(); ++it) {
+            if (it.value() && it.value()->mountPoint() == internalMount) {
+                keys << it.key();
+            }
+        }
+
+        // removeWatcher() unmounts once the last watcher on it is gone.
+        for (const QString& key : keys) {
+            removeWatcher(key);
+        }
+
+        unmountInternalBtrfsMountIfUnused(internalMount);
+        released = true;
+    }
+
+    return released;
+}
+
 bool LiveUpdateManager::setDirectoryOwnerOnlyPermissions(const QString& path)
 {
     const QByteArray nativePath = QFile::encodeName(path);
@@ -1009,7 +1214,7 @@ bool LiveUpdateManager::setDirectoryOwnerOnlyPermissions(const QString& path)
 
 bool LiveUpdateManager::ensureInternalBtrfsMountRoot()
 {
-    const QString root = QStringLiteral("/run/kerythingd/btrfs-live");
+    const QString root = (QString::fromLatin1(AppIdentity::RuntimeRoot)+"/btrfs-live");
 
     QDir dir;
     if (!dir.mkpath(root)) {
@@ -1026,7 +1231,7 @@ bool LiveUpdateManager::ensureInternalBtrfsMountRoot()
     /*
      * Mount propagation settings apply to mounts, not arbitrary directories.
      *
-     * Create a dedicated mount at /run/kerythingd/btrfs-live by bind-mounting
+     * Create a dedicated mount at /usr/lib/everything/runtime/btrfs-live by bind-mounting
      * the directory onto itself. Then make that subtree private so internal
      * Btrfs fanotify mounts created below it do not propagate elsewhere.
      */
@@ -1073,7 +1278,7 @@ bool LiveUpdateManager::ensureInternalBtrfsMountRoot()
 
 void LiveUpdateManager::cleanupStaleInternalBtrfsMounts()
 {
-    const QString root = QStringLiteral("/run/kerythingd/btrfs-live");
+    const QString root = (QString::fromLatin1(AppIdentity::RuntimeRoot)+"/btrfs-live");
     QDir dir(root);
 
     if (!dir.exists()) {
@@ -1337,7 +1542,7 @@ void LiveUpdateManager::unmountInternalBtrfsMountIfUnused(const QString& mountPo
 
     internalBtrfsMountPoints_.remove(mountPoint);
 
-    QDir parent(QStringLiteral("/run/kerythingd/btrfs-live"));
+    QDir parent((QString::fromLatin1(AppIdentity::RuntimeRoot)+"/btrfs-live"));
     parent.rmdir(QFileInfo(mountPoint).fileName());
 }
 
@@ -1461,7 +1666,14 @@ void LiveUpdateManager::startWatcherForTarget(const WatchTarget& target)
             });
 
     connect(watcher, &FanotifyWatcher::fatalError,
-            this, [this](const QString& deviceId, const QString& errorText) {
+            this, [this, key = target.key, watcher](const QString& deviceId, const QString& errorText) {
+                // Forget the dead watcher so a later setKnownDevices() can start
+                // a fresh one for this target. Done before the status below so
+                // removeWatcher()'s NotWatching does not replace it.
+                if (watchersByKey_.value(key) == watcher) {
+                    removeWatcher(key);
+                }
+
                 Q_EMIT liveUpdateStatusChanged(
                     deviceId,
                     LiveUpdateStatus::StaleNeedsRescan,
@@ -1481,11 +1693,52 @@ void LiveUpdateManager::startWatcherForTarget(const WatchTarget& target)
                 logEventBatch(deviceId, mountPoint, fsType, events);
 #endif
 
-                FanotifyHandleResolver resolver(mountPoint);
+                FanotifyHandleResolver resolver(
+                    mountPoint,
+                    fsType.startsWith(QStringLiteral("ntfs"), Qt::CaseInsensitive),
+                    fsType.trimmed().compare(QStringLiteral("vfat"), Qt::CaseInsensitive) == 0 ||
+                    fsType.trimmed().compare(QStringLiteral("msdos"), Qt::CaseInsensitive) == 0);
                 std::vector<LiveUpdateOperation> operations;
                 operations.reserve(events.size());
 
+                QStringList ignoredPaths;
+                for (const auto& hostPath : QCoreApplication::instance()->property("everythingIgnoredPaths").toStringList()) {
+                    const auto path = resolver.watchPathForHostPath(hostPath);
+                    if (!path.isEmpty()) ignoredPaths << path;
+                }
+                const auto infoIsIgnored = [&resolver, &ignoredPaths](const LiveUpdateEventInfo& info) {
+                    auto path = resolver.pathForHandle(info.handle, info.handleType);
+                    if (path.isEmpty()) return false;
+                    if (info.infoType.endsWith("NAME")) path += '/' + info.name;
+                    for (const auto& root : ignoredPaths)
+                        if (path == root || path.startsWith(root + '/')) return true;
+                    return false;
+                };
                 for (const LiveUpdateEvent& event : events) {
+                    if (event.mask & FAN_RENAME) {
+                        // One kernel rename event contains both parents/names;
+                        // a flush boundary can never split a directory move.
+                        // Each half is filtered on its own: moving out of an
+                        // ignored path is a create, moving into one a delete.
+                        for(const auto& kind : {QStringLiteral("OLD_DFID_NAME"),QStringLiteral("NEW_DFID_NAME")}) {
+                            LiveUpdateEvent half;half.mask=kind.startsWith("OLD")?FAN_MOVED_FROM:FAN_MOVED_TO;
+                            bool halfIgnored = false;
+                            for(auto info:event.infos)if(info.infoType==kind){
+                                if (infoIsIgnored(info)) halfIgnored = true;
+                                info.infoType="DFID_NAME";half.infos.push_back(std::move(info));
+                            }
+                            if(!halfIgnored&&!half.infos.empty())operations.push_back(operationFromEvent(resolver,half,isBtrfs,watchedFsNamespace));
+                        }
+                        continue;
+                    }
+                    bool ignored = false;
+                    for (const auto& info : event.infos) {
+                        if (infoIsIgnored(info)) {
+                            ignored = true;
+                            break;
+                        }
+                    }
+                    if (ignored) continue;
                     operations.push_back(operationFromEvent(
                         resolver,
                         event,

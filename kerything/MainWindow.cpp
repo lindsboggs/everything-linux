@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #include "MainWindow.h"
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 #include "SearchResultTableView.h"
-#include "PreviewPane.h"
+#include "ResultsGrid.h"
+#include "FileOperations.h"
+#include <QStackedWidget>
+#include <QStandardItemModel>
+#include <QInputDialog>
+#include <QUuid>
 #include "SaveSearchFilterDialog.h"
 
 #include <algorithm>
@@ -14,8 +22,11 @@
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDesktopServices>
+#include <QBitArray>
+#include <QDataStream>
 #include <QDir>
 #include <QEvent>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
 #include <QHeaderView>
@@ -35,10 +46,14 @@
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QToolButton>
+#include <sys/stat.h>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <QWindow>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QTextBrowser>
 
 #ifdef KERYTHING_WITH_KF6
 #include <QMimeDatabase>
@@ -54,7 +69,6 @@
 #include <KIO/JobUiDelegateFactory>
 #include <KIO/OpenFileManagerWindowJob>
 #include <KService>
-#include <KTerminalLauncherJob>
 #else
 #include <QProcess>
 #endif
@@ -73,11 +87,76 @@
 
 #include "AppController.h"
 #include "HoverRowHighlight.h"
+#include "OrganizeBookmarksDialog.h"
+#include "SingleInstanceServer.h"
 #include "Version.h"
 #include "SearchResultColumns.h"
 
 namespace {
     constexpr qsizetype OpenManyFilesConfirmationThreshold = 10;
+    // Copying more result paths than this asks first: the joined text can reach hundreds of MB.
+    constexpr int CopyAllPathsConfirmationThreshold = 100'000;
+
+    int defaultColumnWidth(int column)
+    {
+        switch (column) {
+            case SearchResultColumn::Name: return 300;
+            case SearchResultColumn::Path: return 450;
+            case SearchResultColumn::Size: return 100;
+            case SearchResultColumn::DateModified: return 175;
+            case SearchResultColumn::DateCreated: return 175;
+            case SearchResultColumn::Attributes: return 70;
+            case SearchResultColumn::Extension: return 90;
+            case SearchResultColumn::Type: return 170;
+            default: return 100;
+        }
+    }
+
+    // Number of sections a QHeaderView::saveState() blob describes, or -1 when it
+    // can't be read. Mirrors QHeaderView's stream layout (Qt 5/6): marker, version,
+    // orientation, sort order/section/shown, visual and logical indices, hidden
+    // bits, hidden sizes, total length, then the section count. (The hidden bits
+    // can't be used: Qt writes them empty when no section is hidden.)
+    int savedHeaderSectionCount(const QByteArray& state)
+    {
+        QDataStream stream(state);
+        stream.setVersion(QDataStream::Qt_5_0);
+        int marker = 0, version = 0, orientation = 0, order = 0, sortSection = 0;
+        bool sortShown = false;
+        QList<int> visualIndices, logicalIndices;
+        QBitArray hidden;
+        QHash<int, int> hiddenSizes;
+        int length = 0, sectionCount = -1;
+        stream >> marker >> version >> orientation >> order >> sortSection >> sortShown
+               >> visualIndices >> logicalIndices >> hidden >> hiddenSizes >> length >> sectionCount;
+        if (stream.status() != QDataStream::Ok || marker != 0x00ff || sectionCount < 0) return -1;
+        return sectionCount;
+    }
+
+    // Restores a state saved with fewer sections than `header` has. Qt can restore
+    // such a state directly, but (Qt 6.12) its total length then leaves out the
+    // added sections, and every state saved afterwards fails restoreState(). So the
+    // old state goes into a header of its own size and is copied across.
+    bool restoreShorterHeaderState(QHeaderView* header, const QByteArray& state, int savedSections)
+    {
+        QStandardItemModel savedModel(0, savedSections);
+        QHeaderView saved(Qt::Horizontal);
+        saved.setModel(&savedModel);
+        if (!saved.restoreState(state)) return false;
+
+        for (int logical = 0; logical < savedSections; ++logical) {
+            const bool hidden = saved.isSectionHidden(logical);
+            if (hidden) saved.showSection(logical); // its pre-hide size comes back
+            header->resizeSection(logical, saved.sectionSize(logical));
+            header->setSectionHidden(logical, hidden);
+        }
+        for (int visual = 0; visual < savedSections; ++visual) {
+            const int logical = saved.logicalIndex(visual);
+            if (header->visualIndex(logical) != visual) header->moveSection(header->visualIndex(logical), visual);
+        }
+        header->setSortIndicator(saved.sortIndicatorSection(), saved.sortIndicatorOrder());
+        return true;
+    }
     constexpr int FilterDropdownIdRole = Qt::UserRole + 1;
     constexpr int FilterDropdownNameRole = Qt::UserRole + 2;
     constexpr int FilterDropdownQueryRole = Qt::UserRole + 3;
@@ -575,7 +654,13 @@ MainWindow::MainWindow(
 )
     : QMainWindow(parent),
       controller_(controller) {
-    setWindowTitle("Kerything");
+    Preferences saved;
+    matchCaseEnabled_ = saved.searchOption("matchCase");
+    matchWholeWordEnabled_ = saved.searchOption("wholeWord");
+    regexEnabled_ = saved.searchOption("regex");
+    matchPathEnabled_ = saved.searchOption("matchPath");
+    ignoreAccentsEnabled_ = saved.searchOption("ignoreAccents");
+    setWindowTitle("Everything");
 
     // Delete the QWidget object when the user closes the window.
     setAttribute(Qt::WA_DeleteOnClose);
@@ -610,6 +695,12 @@ MainWindow::MainWindow(
     model_ = new FileModel(controller_, this);
     tableView_->setModel(model_);
 
+    connect(model_, &FileModel::searchSortRequested, this,
+        [this](int column, Qt::SortOrder) {
+            // Extension and Type are display-only; the sort guard below reverts them.
+            if (SearchResultColumn::isIndexSortable(column) && searchLine_) updateSearch(searchLine_->text());
+        });
+
     // Enable Sorting
     tableView_->setSortingEnabled(true);
     tableView_->horizontalHeader()->setSortIndicatorShown(true);
@@ -618,9 +709,20 @@ MainWindow::MainWindow(
             this, &MainWindow::handleSortSectionClicked);
 
     connect(tableView_->horizontalHeader(), &QHeaderView::sortIndicatorChanged,
-        this, [this](int section, Qt::SortOrder order) {
-            Q_UNUSED(section);
-            Q_UNUSED(order);
+        this, [this](int section, Qt::SortOrder) {
+            auto* header = tableView_->horizontalHeader();
+            if (!SearchResultColumn::isIndexSortable(section)) {
+                // Keep the indicator on the column the results are really sorted by.
+                const QSignalBlocker blocker(header);
+                header->setSortIndicator(previousSortSection_, previousSortOrder_);
+                header->viewport()->update();
+                showTemporaryStatus(QStringLiteral("Results can't be sorted by %1")
+                    .arg(model_->headerData(section, Qt::Horizontal, Qt::DisplayRole).toString()), 3000);
+            } else {
+                previousSortSection_ = section;
+                previousSortOrder_ = header->sortIndicatorOrder();
+            }
+            if (gridView_) gridView_->setSortState(header->sortIndicatorSection(), header->sortIndicatorOrder());
             syncSortMenuActions();
         });
 
@@ -629,6 +731,8 @@ MainWindow::MainWindow(
     tableView_->setSelectionBehavior(QAbstractItemView::SelectRows);
     tableView_->verticalHeader()->setVisible(false);
     tableView_->setWordWrap(false);
+    tableView_->setEditTriggers(QAbstractItemView::EditKeyPressed);
+    tableView_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     installHoverRowHighlight(tableView_);
 
     // Full-row hover
@@ -642,10 +746,10 @@ MainWindow::MainWindow(
     // --- Drag and Drop Configuration ---
     // setDragEnabled(true) tells the view to start a drag if the user moves the
     // mouse while pressing the left button on a selected item.
-    tableView_->setDragEnabled(true);
+    tableView_->setDragEnabled(false);
 
     // DragOnly means we can drag items out, but the application doesn't accept drops.
-    tableView_->setDragDropMode(QAbstractItemView::DragOnly);
+    tableView_->setDragDropMode(QAbstractItemView::NoDragDrop);
 
     // Setting the default action to CopyAction signals to the OS
     // that we want to share/copy the data, which helps the Portal
@@ -655,14 +759,30 @@ MainWindow::MainWindow(
 
     // Allow resizing and horizontal scrolling
     tableView_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    tableView_->horizontalHeader()->setSectionsMovable(true);
     tableView_->horizontalHeader()->setStretchLastSection(true);
     tableView_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
     // Set reasonable default column widths
-    tableView_->setColumnWidth(SearchResultColumn::Name, 375);
-    tableView_->setColumnWidth(SearchResultColumn::Path, 525);
-    tableView_->setColumnWidth(SearchResultColumn::Size, 100);
-    // Column 3 (Date) will take the remaining space due to stretchLastSection
+    applyDefaultColumnWidths();
+    for (int column = 0; column < SearchResultColumn::Count; ++column)
+        tableView_->setColumnHidden(column, !SearchResultColumn::isVisibleByDefault(column));
+
+    connect(tableView_, &SearchResultTableView::columnVisibilityChanged, this, [this](int column, bool hidden) {
+        if (hidden && column == tableView_->horizontalHeader()->sortIndicatorSection()) {
+            // Don't leave the results sorted by a column the user can no longer see.
+            lastSortSection_ = SearchResultColumn::Name;
+            tableView_->horizontalHeader()->setSortIndicator(SearchResultColumn::Name, Qt::AscendingOrder);
+        }
+        saveColumnState();
+    });
+    connect(tableView_, &SearchResultTableView::resetColumnsRequested, this, [this] {
+        applyDefaultColumnWidths();
+        for (int column = 0; column < SearchResultColumn::Count; ++column)
+            if (!SearchResultColumn::isVisibleByDefault(column)) tableView_->setColumnHidden(column, true);
+        ensureSortableSortColumn();
+        saveColumnState();
+    });
 
     // Use initial state to set column widths if provided
     if (initialState &&
@@ -674,22 +794,49 @@ MainWindow::MainWindow(
         }
     }
 
-    // Splitter hosting the search results table and the collapsible preview pane
-    previewPane_ = new PreviewPane(centralWidget);
-    previewPane_->setVisible(false);
+    resultsStack_ = new QStackedWidget(centralWidget);
+    gridView_ = new ResultsGrid(centralWidget);
+    gridView_->setModel(model_);
+    gridView_->setSelectionModel(tableView_->selectionModel());
+    // Table renames use the Name column's own delegate, not the view's default one.
+    for(auto* delegate:{tableView_->itemDelegate(),tableView_->itemDelegateForColumn(SearchResultColumn::Name),gridView_->itemDelegate()})
+        if(delegate)connect(delegate,&QAbstractItemDelegate::closeEditor,this,[this]{QTimer::singleShot(0,this,&MainWindow::refreshDirtyLiveUpdatesIfNeeded);});
+    resultsStack_->addWidget(tableView_);
+    resultsStack_->addWidget(gridView_);
+    layout->addWidget(resultsStack_, 1);
+    connect(gridView_, &QAbstractItemView::doubleClicked, this, &MainWindow::openFile);
+    connect(model_, &FileModel::renameRequested, this, [this](int row, const QString& name) {
+        if (auto request = FileOperations::capture(*model_, row)) {
+            request->renameTo = name;
+            controller_->performFileOperations({*request});
+        }
+    });
 
-    mainSplitter_ = new QSplitter(Qt::Horizontal, centralWidget);
-    mainSplitter_->addWidget(tableView_);
-    mainSplitter_->addWidget(previewPane_);
-    mainSplitter_->setStretchFactor(0, 1);
-    mainSplitter_->setStretchFactor(1, 0);
-    mainSplitter_->setCollapsible(0, false);
-    mainSplitter_->setCollapsible(1, true);
-    layout->addWidget(mainSplitter_);
+    auto* kinds = new QHBoxLayout;
+    const QStringList labels = {"Video", "Pictures", "Audio", "Documents", "Archives", "Programs"};
+    const QStringList macros = {"video", "image", "audio", "doc", "zip", "exe"};
+    for (int i = 0; i < macros.size(); ++i) {
+        auto* button = new QToolButton(centralWidget);
+        button->setText(labels[i]); button->setCheckable(true);
+        button->setProperty("kind", macros[i]);
+        button->setStyleSheet("QToolButton:checked { background-color: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); border-radius: 3px; padding: 3px 8px; font-weight: bold; } QToolButton { padding: 3px 8px; }");
+        button->setObjectName("kind-" + macros[i]);
+        kindButtons_ << button; kinds->addWidget(button);
+        connect(button, &QToolButton::clicked, this, [this, macro = macros[i]] {
+            setKind(activeKind_ == macro ? QString() : macro);
+        });
+    }
+    kinds->addStretch();
+    auto* viewButton = new QToolButton(centralWidget);
+    viewButton->setText("Thumbnails"); viewButton->setCheckable(true);
+    viewButton->setObjectName("gridButton");
+    connect(viewButton, &QToolButton::toggled, this, &MainWindow::setGridView);
+    kinds->addWidget(viewButton);
+    layout->insertLayout(1, kinds);
 
     // --- Action State Management ---
-    auto updateActionStates = [this]() {
-        const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
+    auto updateActionStates = updateActionStates_ = [this]() {
+        const QModelIndexList selectedRows = actionRows();
         const qsizetype count = selectedRows.count();
         const qsizetype mountedCount = model_ ? model_->mountedRowCount(selectedRows) : 0;
         const bool hasMountedSelection = mountedCount > 0;
@@ -712,7 +859,7 @@ MainWindow::MainWindow(
             );
         }
 
-        // Open Location & Terminal: only for single mounted selection.
+        // Open Location: only for single mounted selection.
         QAction* openLocAction = findChild<QAction*>("openLocationAction");
         if (openLocAction) {
             openLocAction->setEnabled(count == 1 && hasMountedSelection);
@@ -723,15 +870,9 @@ MainWindow::MainWindow(
             );
         }
 
-        QAction* openTerminalAction = findChild<QAction*>("openTerminalAction");
-        if (openTerminalAction) {
-            openTerminalAction->setEnabled(count == 1 && hasMountedSelection);
-            openTerminalAction->setStatusTip(
-                count == 1 && !hasMountedSelection
-                    ? QStringLiteral("Device is not mounted. Mount the device to open a terminal there.")
-                    : QString()
-            );
-        }
+        if (auto* a = findChild<QAction*>("renameAction")) a->setEnabled(count == 1 && mountedCount == 1);
+        for (auto name : {"trashAction", "deleteAction"})
+            if (auto* a = findChild<QAction*>(name)) a->setEnabled(count > 0 && mountedCount == count);
 
         // Copy Actions: Enabled if something is selected
         QAction* copyFilesAction = findChild<QAction*>("copyFilesAction");
@@ -763,6 +904,17 @@ MainWindow::MainWindow(
             copyPathsAction->setText(count <= 1 ? "Copy Full Path" : "Copy " + QString::number(count) + " Full Paths");
         }
 
+        if (auto* a = findChild<QAction*>(QStringLiteral("copyShellPathsAction"))) {
+            a->setEnabled(count > 0);
+            a->setText(count <= 1 ? QStringLiteral("Copy for Terminal")
+                                  : QStringLiteral("Copy %1 Paths for Terminal").arg(count));
+        }
+
+        if (auto* a = findChild<QAction*>(QStringLiteral("copyAllResultPathsAction")))
+            a->setEnabled(model_ && model_->rowCount() > 0);
+        if (auto* a = findChild<QAction*>(QStringLiteral("exportResultsAction")))
+            a->setEnabled(model_ && model_->rowCount() > 0);
+
         QAction* copyParentPathsAction = findChild<QAction*>(QStringLiteral("copyParentPathsAction"));
         if (copyParentPathsAction) {
             copyParentPathsAction->setEnabled(count > 0);
@@ -776,11 +928,10 @@ MainWindow::MainWindow(
 
     // Trigger update whenever selection changes
     connect(tableView_->selectionModel(), &QItemSelectionModel::selectionChanged, this, updateActionStates);
-    connect(tableView_->selectionModel(), &QItemSelectionModel::selectionChanged, this, &MainWindow::updatePreview);
+    connect(tableView_->selectionModel(), &QItemSelectionModel::selectionChanged, this, &MainWindow::updateResultStatus);
 
     // Also trigger it when the search results change (model reset)
     connect(tableView_->model(), &QAbstractItemModel::modelReset, this, updateActionStates);
-    connect(tableView_->model(), &QAbstractItemModel::modelReset, this, &MainWindow::updatePreview);
     // ---------------------
 
     // Status Bar
@@ -813,6 +964,10 @@ MainWindow::MainWindow(
     matchCaseChip_ = makeSearchOptionChip(QStringLiteral("Click to turn off Match Case"));
     matchWholeWordChip_ = makeSearchOptionChip(QStringLiteral("Click to turn off Match Whole Word"));
     regexChip_ = makeSearchOptionChip(QStringLiteral("Click to turn off Regex"));
+    matchPathChip_ = makeSearchOptionChip(QStringLiteral("Click to turn off Match Path"));
+    ignoreAccentsChip_ = makeSearchOptionChip(QStringLiteral("Click to turn off Ignore Accents"));
+    searchContentChip_ = makeSearchOptionChip(QStringLiteral("Click to turn off Words Inside Documents"));
+    kindChip_ = makeSearchOptionChip(QStringLiteral("Click to show all kinds"));
 
     connect(filterChip_, &QToolButton::clicked, this, [this]() {
         applySearchFilter(QString(), QString(), QString());
@@ -830,6 +985,20 @@ MainWindow::MainWindow(
         setRegexEnabled(false);
     });
 
+    // The option actions persist the change and re-run the search.
+    connect(matchPathChip_, &QToolButton::clicked, this, [this]() {
+        if (matchPathAct_) matchPathAct_->setChecked(false);
+    });
+    connect(ignoreAccentsChip_, &QToolButton::clicked, this, [this]() {
+        if (ignoreAccentsAct_) ignoreAccentsAct_->setChecked(false);
+    });
+    connect(searchContentChip_, &QToolButton::clicked, this, [this]() {
+        if (searchContentAct_) searchContentAct_->setChecked(false);
+    });
+    connect(kindChip_, &QToolButton::clicked, this, [this]() {
+        setKind(QString());
+    });
+
     chipContainer_ = new QWidget(this);
     auto* chipLayout = new QHBoxLayout(chipContainer_);
     chipLayout->setContentsMargins(6, 0, 0, 0);
@@ -837,6 +1006,10 @@ MainWindow::MainWindow(
     chipLayout->addWidget(matchCaseChip_);
     chipLayout->addWidget(matchWholeWordChip_);
     chipLayout->addWidget(regexChip_);
+    chipLayout->addWidget(matchPathChip_);
+    chipLayout->addWidget(ignoreAccentsChip_);
+    chipLayout->addWidget(searchContentChip_);
+    chipLayout->addWidget(kindChip_);
     chipLayout->addWidget(filterChip_);
     chipContainer_->setVisible(false);
 
@@ -850,7 +1023,8 @@ MainWindow::MainWindow(
     }
 
     // Connect search bar to our search logic
-    connect(searchLine_, &QLineEdit::textChanged, this, &MainWindow::updateSearch);
+    connect(searchLine_, &QLineEdit::textChanged, this, [this](const QString &text){updateSearch(text);});
+    connect(searchLine_, &QLineEdit::returnPressed, this, &MainWindow::recordSearchHistory);
     connect(searchLine_, &QLineEdit::textChanged, this, [this](const QString& text) {
         if (saveSearchFilterAction_) {
             saveSearchFilterAction_->setEnabled(!text.trimmed().isEmpty());
@@ -895,9 +1069,13 @@ MainWindow::MainWindow(
     upToTable->setContext(Qt::WidgetShortcut);
 
     auto focusTable = [this]() {
-        tableView_->setFocus();
-        if (tableView_->currentIndex().row() < 0 && model_->rowCount() > 0) {
-            tableView_->setCurrentIndex(model_->index(0, 0));
+        recordSearchHistory();
+        // The visible results view: the table, or the thumbnail grid in grid mode.
+        auto* view = resultsStack_ && resultsStack_->currentWidget() == gridView_
+            ? static_cast<QAbstractItemView*>(gridView_) : static_cast<QAbstractItemView*>(tableView_);
+        view->setFocus();
+        if (view->currentIndex().row() < 0 && model_->rowCount() > 0) {
+            view->setCurrentIndex(model_->index(0, 0));
         }
     };
     connect(downToTable, &QShortcut::activated, focusTable);
@@ -917,9 +1095,10 @@ MainWindow::MainWindow(
     clearSearch->setContext(Qt::WidgetShortcut);
     connect(clearSearch, &QShortcut::activated, this, clearSearchOnly);
 
-    // Escape in the results list clears the search and returns focus to the search line.
-    auto *clearSearchFromTable = new QShortcut(QKeySequence(Qt::Key_Escape), tableView_);
-    clearSearchFromTable->setContext(Qt::WidgetShortcut);
+    // Escape in the results (table or grid) clears the search and returns focus to the search line.
+    // An open rename editor consumes its own Escape (ShortcutOverride) first.
+    auto *clearSearchFromTable = new QShortcut(QKeySequence(Qt::Key_Escape), resultsStack_);
+    clearSearchFromTable->setContext(Qt::WidgetWithChildrenShortcut);
     connect(clearSearchFromTable, &QShortcut::activated, this, clearSearchAndFocus);
     // ---------------------
 
@@ -937,8 +1116,8 @@ MainWindow::MainWindow(
     connect(closeWindowAct, &QAction::triggered, this, &QWidget::close);
     addAction(closeWindowAct);
 
-    // Quit Kerything
-    auto *quitAct = new QAction(QIcon::fromTheme("application-exit"), "Quit Kerything", this);
+    // Quit Everything
+    auto *quitAct = new QAction(QIcon::fromTheme("application-exit"), "Quit Everything", this);
     quitAct->setShortcut(QKeySequence::Quit);
     connect(quitAct, &QAction::triggered, this, [this]() {
          if (controller_) {
@@ -950,8 +1129,8 @@ MainWindow::MainWindow(
      });
     addAction(quitAct);
 
-    // Configure Kerything
-    auto* configureAct = new QAction(QIcon::fromTheme("configure"), QStringLiteral("Configure Kerything..."), this);
+    // Configure Everything
+    auto* configureAct = new QAction(QIcon::fromTheme("configure"), QStringLiteral("Configure Everything..."), this);
     configureAct->setShortcut(QKeySequence::Preferences);
     connect(configureAct, &QAction::triggered, this, [this]() {
         if (controller_) {
@@ -1045,8 +1224,8 @@ MainWindow::MainWindow(
     });
     addAction(showFiltersDropdownAct_);
 
-    // About Kerything
-    auto *aboutAct = new QAction(QIcon::fromTheme("kerything"), "About Kerything", this);
+    // About Everything
+    auto *aboutAct = new QAction(QIcon::fromTheme("everything"), "About Everything", this);
     connect(aboutAct, &QAction::triggered, this, &MainWindow::showAbout);
 
 #ifdef KERYTHING_ENABLE_MEMORY_STATS
@@ -1099,6 +1278,20 @@ MainWindow::MainWindow(
     connect(resetSearchAct, &QAction::triggered, this, &MainWindow::resetSearchStateAndFocus);
     addAction(resetSearchAct);
 
+    auto optionAction = [&](const QString &label, const QString &key, bool checked, auto changed) {
+        auto *action = new QAction(label,this);
+        action->setCheckable(true); action->setChecked(checked);
+        connect(action,&QAction::toggled,this,[this,key,changed](bool enabled) {
+            Preferences().setSearchOption(key,enabled); changed(enabled);
+            updateSearchOptionChips();
+            updateSearchMenuTitle();
+            updateSearch(searchLine_ ? searchLine_->text() : QString());
+        });
+        return action;
+    };
+    matchPathAct_ = optionAction("Match Path","matchPath",matchPathEnabled_,[this](bool v) { matchPathEnabled_ = v; });
+    ignoreAccentsAct_ = optionAction("Ignore Accents","ignoreAccents",ignoreAccentsEnabled_,[this](bool v) { ignoreAccentsEnabled_ = v; });
+    searchContentAct_ = optionAction("Words Inside Documents (content:)","searchContent",Preferences().searchOption("searchContent"),[](bool) {});
     // Match Case
     matchCaseAct_ = new QAction(
         QIcon::fromTheme(
@@ -1197,12 +1390,88 @@ MainWindow::MainWindow(
     connect(copyParentPathsAct, &QAction::triggered, this, &MainWindow::copyParentPaths);
     addAction(copyParentPathsAct);
 
-    // Alt+Shift+F4: Open Terminal
-    auto *terminalAct = new QAction(QIcon::fromTheme("utilities-terminal"), "Open Terminal Here", this);
-    terminalAct->setShortcut(QKeySequence(Qt::ALT | Qt::SHIFT | Qt::Key_F4));
-    terminalAct->setObjectName("openTerminalAction");
-    connect(terminalAct, &QAction::triggered, this, &MainWindow::openTerminal);
-    addAction(terminalAct);
+    // Copy for Terminal: POSIX shell-quoted full paths, space-separated
+    auto* copyShellPathsAct = new QAction(QIcon::fromTheme("utilities-terminal"), "Copy for Terminal", this);
+    copyShellPathsAct->setObjectName("copyShellPathsAction");
+    copyShellPathsAct->setStatusTip(QStringLiteral("Copy the selected paths quoted for pasting into a shell"));
+    connect(copyShellPathsAct, &QAction::triggered, this, &MainWindow::copyShellQuotedPaths);
+    addAction(copyShellPathsAct);
+
+    auto* copyAllResultPathsAct = new QAction(QIcon::fromTheme("edit-copy-path"), "Copy All Result Paths", this);
+    copyAllResultPathsAct->setObjectName("copyAllResultPathsAction");
+    copyAllResultPathsAct->setStatusTip(QStringLiteral("Copy the full path of every result, one per line"));
+    connect(copyAllResultPathsAct, &QAction::triggered, this, &MainWindow::copyAllResultPaths);
+    addAction(copyAllResultPathsAct);
+
+    auto* exportResultsAct = new QAction(QIcon::fromTheme("document-export", QIcon::fromTheme("document-save-as")),
+                                         QStringLiteral("Export Results…"), this);
+    exportResultsAct->setObjectName("exportResultsAction");
+    exportResultsAct->setStatusTip(QStringLiteral("Save the current results as CSV, plain text, or an Everything file list (EFU)"));
+    connect(exportResultsAct, &QAction::triggered, this, &MainWindow::exportResults);
+    addAction(exportResultsAct);
+
+    // Hidden/system visibility: view-only policy (no rescan), shared with Preferences > Advanced.
+    const IndexPolicy initialPolicy = Preferences().indexPolicy();
+    showHiddenAct_ = new QAction(QStringLiteral("Show Hidden Files"), this);
+    showHiddenAct_->setCheckable(true);
+    showHiddenAct_->setChecked(initialPolicy.includeHidden);
+    showHiddenAct_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
+    showHiddenAct_->setStatusTip(QStringLiteral("Show hidden files and folders in results (no rescan needed)"));
+    connect(showHiddenAct_, &QAction::toggled, this, [this](bool checked) {
+        setIndexVisibility(checked, showSystemAct_ ? showSystemAct_->isChecked() : true);
+    });
+    addAction(showHiddenAct_);
+
+    showSystemAct_ = new QAction(QStringLiteral("Show System Files"), this);
+    showSystemAct_->setCheckable(true);
+    showSystemAct_->setChecked(initialPolicy.includeSystem);
+    showSystemAct_->setStatusTip(QStringLiteral("Show system files and folders in results (no rescan needed)"));
+    connect(showSystemAct_, &QAction::toggled, this, [this](bool checked) {
+        setIndexVisibility(showHiddenAct_ ? showHiddenAct_->isChecked() : true, checked);
+    });
+    addAction(showSystemAct_);
+
+    auto* searchHistoryAct = new QAction(QIcon::fromTheme("view-history", QIcon::fromTheme("document-open-recent")),
+                                         QStringLiteral("Search History…"), this);
+    searchHistoryAct->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Space));
+    searchHistoryAct->setStatusTip(QStringLiteral("Pick a recent search (when search history is enabled in Settings)"));
+    connect(searchHistoryAct, &QAction::triggered, this, &MainWindow::showSearchHistoryMenu);
+    addAction(searchHistoryAct);
+
+    addBookmarkAct_ = new QAction(QIcon::fromTheme("bookmark-new"), QStringLiteral("Add Bookmark…"), this);
+    addBookmarkAct_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_D));
+    addBookmarkAct_->setStatusTip(QStringLiteral("Save the search, filter, options, sort and columns as a bookmark"));
+    connect(addBookmarkAct_, &QAction::triggered, this, &MainWindow::promptAddBookmark);
+    addAction(addBookmarkAct_);
+
+    organizeBookmarksAct_ = new QAction(QIcon::fromTheme("bookmarks-organize"), QStringLiteral("Organize Bookmarks…"), this);
+    organizeBookmarksAct_->setStatusTip(QStringLiteral("Reorder, edit and delete bookmarks"));
+    connect(organizeBookmarksAct_, &QAction::triggered, this, [this] {
+        if (OrganizeBookmarksDialog::organize(this)) rebuildBookmarksMenu();
+    });
+    addAction(organizeBookmarksAct_);
+
+    auto* renameAct = new QAction("Rename", this);
+    renameAct->setObjectName("renameAction"); renameAct->setShortcut(QKeySequence(Qt::Key_F2));
+    connect(renameAct, &QAction::triggered, this, [this] {
+        auto rows = actionRows();
+        if (rows.size() == 1 && model_->isMountedRow(rows.first().row())) {
+            auto* view = resultsStack_->currentWidget() == gridView_ ? static_cast<QAbstractItemView*>(gridView_) : tableView_;
+            view->edit(model_->index(rows.first().row(), 0));
+        }
+    });
+    auto* trashAct = new QAction("Move to Trash", this);
+    trashAct->setObjectName("trashAction"); trashAct->setShortcut(QKeySequence(Qt::Key_Delete));
+    connect(trashAct, &QAction::triggered, this, [this] { deleteSelected(false); });
+    auto* deleteAct = new QAction("Delete Permanently…", this);
+    deleteAct->setObjectName("deleteAction"); deleteAct->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_Delete));
+    connect(deleteAct, &QAction::triggered, this, [this] { deleteSelected(true); });
+    // Rename/Delete keys act on results only while the results have focus: Delete in the
+    // search box or filter dropdown must never trash the selection.
+    for (auto* action : {renameAct, trashAct, deleteAct}) {
+        action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+        resultsStack_->addAction(action);
+    }
 
     // File Menu
     auto* fileMenu = menuBar()->addMenu("File");
@@ -1211,7 +1480,11 @@ MainWindow::MainWindow(
     fileMenu->addSeparator();
     fileMenu->addAction(openAct);
     fileMenu->addAction(showInFileManagerAct);
-    fileMenu->addAction(terminalAct);
+    fileMenu->addAction(renameAct);
+    fileMenu->addAction(trashAct);
+    fileMenu->addAction(deleteAct);
+    fileMenu->addSeparator();
+    fileMenu->addAction(exportResultsAct);
     fileMenu->addSeparator();
     fileMenu->addAction(quitAct);
 
@@ -1220,29 +1493,65 @@ MainWindow::MainWindow(
     editMenu->addAction(copyFilesAct);
     editMenu->addAction(copyFileNamesAct);
     editMenu->addAction(copyPathsAct);
+    editMenu->addAction(copyShellPathsAct);
     editMenu->addAction(copyParentPathsAct);
+    editMenu->addSeparator();
+    editMenu->addAction(copyAllResultPathsAct);
 
     // View Menu
     auto* viewMenu = menuBar()->addMenu(QStringLiteral("View"));
     viewMenu->addAction(showFiltersDropdownAct_);
 
-    togglePreviewAct_ = new QAction(
-        QIcon::fromTheme(
-            QStringLiteral("view-preview"),
-            QIcon::fromTheme(QStringLiteral("document-preview"))
-        ),
-        QStringLiteral("Preview Pane"),
-        this
-    );
-    togglePreviewAct_->setShortcut(QKeySequence(Qt::ALT | Qt::Key_P));
-    togglePreviewAct_->setCheckable(true);
-    togglePreviewAct_->setChecked(false);
-    togglePreviewAct_->setStatusTip(QStringLiteral("Show or hide the preview pane"));
-    connect(togglePreviewAct_, &QAction::toggled, this, &MainWindow::setPreviewPaneVisible);
-    addAction(togglePreviewAct_);
-    viewMenu->addAction(togglePreviewAct_);
+    gridAct_ = viewMenu->addAction("Thumbnail Grid");
+    gridAct_->setCheckable(true); gridAct_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_G));
+    addAction(gridAct_);
+    connect(gridAct_, &QAction::toggled, this, &MainWindow::setGridView);
+
+    // Thumbnail zoom (grid view only). The grid handles these keys itself when it has
+    // focus; the actions make them work from the search box and the menu too.
+    // The platform's standard zoom keys usually include Ctrl+- itself; register each
+    // key once, or Qt reports the duplicate as an ambiguous shortcut and ignores it.
+    const auto zoomShortcuts = [](QKeySequence primary, QKeySequence::StandardKey standard) {
+        QList<QKeySequence> keys{primary};
+        for (const auto& key : QKeySequence::keyBindings(standard))
+            if (!key.isEmpty() && !keys.contains(key)) keys << key;
+        return keys;
+    };
+    zoomInAct_ = viewMenu->addAction(QIcon::fromTheme("zoom-in"), QStringLiteral("Zoom In"));
+    zoomInAct_->setShortcuts(zoomShortcuts(QKeySequence(Qt::CTRL | Qt::Key_Equal), QKeySequence::ZoomIn));
+    zoomOutAct_ = viewMenu->addAction(QIcon::fromTheme("zoom-out"), QStringLiteral("Zoom Out"));
+    zoomOutAct_->setShortcuts(zoomShortcuts(QKeySequence(Qt::CTRL | Qt::Key_Minus), QKeySequence::ZoomOut));
+    resetZoomAct_ = viewMenu->addAction(QIcon::fromTheme("zoom-original"), QStringLiteral("Reset Zoom"));
+    resetZoomAct_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
+    for (auto* action : {zoomInAct_, zoomOutAct_, resetZoomAct_}) {
+        action->setEnabled(false);
+        addAction(action);
+    }
+    connect(zoomInAct_, &QAction::triggered, gridView_, &ResultsGrid::zoomIn);
+    connect(zoomOutAct_, &QAction::triggered, gridView_, &ResultsGrid::zoomOut);
+    connect(resetZoomAct_, &QAction::triggered, gridView_, &ResultsGrid::resetZoom);
+    connect(gridView_, &ResultsGrid::thumbnailSizeChanged, this, [this](int size) {
+        Preferences preferences;
+        auto state = preferences.windowState();
+        state.thumbnailSize = size;
+        preferences.saveWindowState(state);
+        // Restoring a saved size also lands here; only report user zooms.
+        if (isActiveWindow() && resultsStack_->currentWidget() == gridView_)
+            showTemporaryStatus(QStringLiteral("Thumbnail size: %1 px").arg(size), 2000);
+    });
 
     viewMenu->addSeparator();
+
+    // View > Columns: rebuilt each time the View menu opens so checkmarks match the header.
+    columnsMenu_ = tableView_->createColumnMenu(viewMenu);
+    viewMenu->addMenu(columnsMenu_);
+    connect(viewMenu, &QMenu::aboutToShow, this, [this, viewMenu] {
+        QMenu* fresh = tableView_->createColumnMenu(viewMenu);
+        viewMenu->insertMenu(columnsMenu_->menuAction(), fresh);
+        viewMenu->removeAction(columnsMenu_->menuAction());
+        columnsMenu_->deleteLater();
+        columnsMenu_ = fresh;
+    });
 
     // View Menu > Sort by
     auto* sortByMenu = viewMenu->addMenu(
@@ -1270,7 +1579,7 @@ MainWindow::MainWindow(
         applySortColumnFromMenu(SearchResultColumn::Name);
     });
 
-    sortByPathAct_ = new QAction(QStringLiteral("Path"), this);
+    sortByPathAct_ = new QAction(QStringLiteral("Folder"), this);
     sortByPathAct_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_2));
     sortByPathAct_->setCheckable(true);
     sortByPathAct_->setStatusTip(QStringLiteral("Sort results by parent path"));
@@ -1303,6 +1612,11 @@ MainWindow::MainWindow(
         applySortColumnFromMenu(SearchResultColumn::DateModified);
     });
 
+    for (const auto& pair : {qMakePair(QString("Date Created"), int(SearchResultColumn::DateCreated)), qMakePair(QString("Attributes"), int(SearchResultColumn::Attributes))}) {
+        auto* action = sortByMenu->addAction(pair.first); action->setCheckable(true);
+        action->setData(pair.second); sortColumnActionGroup_->addAction(action);
+        connect(action, &QAction::triggered, this, [this, column = pair.second] { applySortColumnFromMenu(column); });
+    }
     sortByMenu->addSeparator();
 
     sortOrderActionGroup_ = new QActionGroup(this);
@@ -1330,14 +1644,25 @@ MainWindow::MainWindow(
     searchMenu_ = menuBar()->addMenu(QStringLiteral("Search"));
     searchMenu_->addAction(matchCaseAct_);
     searchMenu_->addAction(matchWholeWordAct_);
+    searchMenu_->addAction(matchPathAct_);
+    searchMenu_->addAction(ignoreAccentsAct_);
+    searchMenu_->addAction(searchContentAct_);
     searchMenu_->addAction(regexAct_);
     searchMenu_->addSeparator();
+    searchMenu_->addAction(showHiddenAct_);
+    searchMenu_->addAction(showSystemAct_);
+    searchMenu_->addSeparator();
+    searchMenu_->addAction(searchHistoryAct);
     searchMenu_->addAction(resetSearchAct);
     updateSearchMenuTitle();
 
     // Filter Menu
     filterMenu_ = menuBar()->addMenu(QStringLiteral("Filter"));
     rebuildFilterMenu();
+
+    bookmarksMenu_ = menuBar()->addMenu("Bookmarks");
+    connect(bookmarksMenu_, &QMenu::aboutToShow, this, &MainWindow::rebuildBookmarksMenu);
+    rebuildBookmarksMenu();
 
     // Index Menu
     indexMenu_ = menuBar()->addMenu(QStringLiteral("Index"));
@@ -1363,6 +1688,12 @@ MainWindow::MainWindow(
     helpMenu->addAction(searchBenchmarkAct);
     helpMenu->addSeparator();
 #endif
+    // The dialog itself is built only when this is first triggered.
+    auto* searchSyntaxAct = new QAction(QIcon::fromTheme(QStringLiteral("help-contents")),
+                                        QStringLiteral("Search Syntax && Shortcuts"), this);
+    connect(searchSyntaxAct, &QAction::triggered, this, &MainWindow::showSearchSyntaxHelp);
+    helpMenu->addAction(searchSyntaxAct);
+    helpMenu->addSeparator();
     helpMenu->addAction(aboutAct);
     // ---------------------
 
@@ -1388,14 +1719,11 @@ MainWindow::MainWindow(
                     setFiltersDropdownVisible(enabled);
                 });
 
-        connect(controller_, &AppController::showPreviewPaneChanged,
-                this, [this](bool enabled) {
-                    setPreviewPaneVisible(enabled);
-                });
-
         connect(controller_, &AppController::indexesChanged,
                 this, [this]() {
+                    indexPolicy_.reset();
                     rebuildIndexMenu();
+                    syncIndexVisibilityActions();
                 });
     }
 
@@ -1412,31 +1740,42 @@ MainWindow::MainWindow(
     if (initialState) {
         applyNewWindowState(*initialState);
     } else {
-        const int defaultSortColumn = controller_
-            ? controller_->defaultSortColumn()
-            : SearchResultColumn::Name;
-
-        const Qt::SortOrder defaultSortOrder = controller_
-            ? controller_->defaultSortOrder()
-            : Qt::AscendingOrder;
+        const auto state = saved.windowState();
+        // Restore geometry through Qt so maximized/fullscreen state and moved
+        // or removed monitors are handled along with the normal window rect.
+        restoreGeometry(state.geometry);
+        restoreColumnState(state.columns);
+        gridView_->setThumbnailSize(state.thumbnailSize);
+        setGridView(state.grid);
+        const int defaultSortColumn = SearchResultColumn::isIndexSortable(state.sortColumn)
+            ? state.sortColumn : int(SearchResultColumn::Name);
+        const Qt::SortOrder defaultSortOrder = state.sortOrder;
 
         tableView_->horizontalHeader()->setSortIndicator(defaultSortColumn, defaultSortOrder);
         lastSortSection_ = defaultSortColumn;
+        ensureSortableSortColumn();
+        gridView_->setSortState(tableView_->horizontalHeader()->sortIndicatorSection(),
+                                tableView_->horizontalHeader()->sortIndicatorOrder());
         syncSortMenuActions();
 
-        const bool defaultPreviewVisible = controller_ && controller_->showPreviewPane();
-        setPreviewPaneVisible(defaultPreviewVisible);
 
         updateSearch(QString());
     }
 }
 
-void MainWindow::updateSearch(const QString &text) {
-    if (shouldDeferLiveRefresh()) {
-        liveStructuralRefreshDirty_ = true;
-        return;
-    }
+MainWindow::~MainWindow()
+{
+    stopSearches();
+}
 
+void MainWindow::stopSearches()
+{
+    if (searchCancelled_) searchCancelled_->store(true, std::memory_order_relaxed);
+    for (auto& future : searchFutures_) future.waitForFinished();
+    searchFutures_.clear();
+}
+
+void MainWindow::updateSearch(const QString &text, bool live) {
     if (model_) {
         const QString regexHighlightPattern = regexEnabled_
             ? regexHighlightPatternForSearchText(
@@ -1461,111 +1800,91 @@ void MainWindow::updateSearch(const QString &text) {
         );
     }
 
-    auto start1 = std::chrono::steady_clock::now();
-
-    const std::vector<IndexController::RecordHandle> selectedHandles =
-        captureSelectedRecordHandles();
-    const std::optional<IndexController::RecordHandle> currentHandle =
-        captureCurrentRecordHandle();
+    if (!controller_ || !controller_->indexController() || !model_) return;
+    if (searchCancelled_) searchCancelled_->store(true, std::memory_order_relaxed);
+    const auto cancelled = searchCancelled_ = std::make_shared<std::atomic_bool>(false);
+    const quint64 generation = ++searchGeneration_;
 
     QString rawEffectiveQuery = text;
-
+    if (!activeKind_.isEmpty()) rawEffectiveQuery = "<" + (text.trimmed().isEmpty() ? QString("*.*") : text) + "> " + activeKind_ + ":";
     if (!activeSearchFilter_.isEmpty()) {
-        if (!rawEffectiveQuery.trimmed().isEmpty()) {
-            rawEffectiveQuery += QLatin1Char(' ');
-        }
-
-        rawEffectiveQuery += activeSearchFilter_;
+        if (!rawEffectiveQuery.trimmed().isEmpty()) rawEffectiveQuery += QLatin1Char(' ');
+        rawEffectiveQuery += "<"+activeSearchFilter_+">";
     }
-
-    const QString effectiveQuery = effectiveSearchQueryWithFilterMacros(
-        rawEffectiveQuery,
-        controller_ ? controller_->searchFilters() : std::vector<SearchFilterPreference>{}
-    );
-
-    std::vector<IndexController::RecordHandle> results;
-
-    if (regexEnabled_) {
-        const IndexController::SearchOptions regexOptions{
-            .matchCase = matchCaseEnabled_,
-            .matchWholeWord = false,
-            .useRegex = true
-        };
-
-        IndexController::RegexSearchResult regexResult =
-            controller_->indexController()->performRegexSearchWithError(
-                effectiveQuery.toStdString(),
-                regexOptions
-            );
-
-        if (regexResult.errorText) {
-            auto end1 = std::chrono::steady_clock::now();
-
-            if (model_) {
-                model_->setSearchHighlightTerms(
-                    {},
-                    false,
-                    matchCaseEnabled_,
-                    false,
-                    true
-                );
+    const bool structuredRegex = regexEnabled_ && (!activeKind_.isEmpty() || !activeSearchFilter_.isEmpty());
+    if (structuredRegex) {
+        auto pattern = text;
+        pattern.replace("\\", "\\\\"); pattern.replace("\"", "\\\"");
+        rawEffectiveQuery = "regex:\"" + pattern + "\"";
+        if (!activeKind_.isEmpty()) rawEffectiveQuery += " " + activeKind_ + ":";
+        if (!activeSearchFilter_.isEmpty()) rawEffectiveQuery += " <" + activeSearchFilter_ + ">";
+    }
+    const auto query = (regexEnabled_ && !structuredRegex ? text : rawEffectiveQuery).toStdString();
+    IndexController::SearchOptions options{
+        .matchCase = matchCaseEnabled_,
+        .matchWholeWord = matchWholeWordEnabled_,
+        .useRegex = regexEnabled_ && !structuredRegex,
+        .matchPath = matchPathEnabled_,
+        .ignoreAccents = ignoreAccentsEnabled_
+    };
+    // The menu action mirrors the saved "searchContent" option for this window.
+    options.searchContent = searchContentAct_ ? searchContentAct_->isChecked() : Preferences().searchOption("searchContent");
+    if (!indexPolicy_) indexPolicy_ = Preferences().indexPolicy();
+    const auto& policy = *indexPolicy_;
+    options.includeHidden = policy.includeHidden;
+    options.includeSystem = policy.includeSystem;
+    options.excludedFolders = policy.excludedFolders;
+    options.systemFolders = policy.systemFolders;
+    for (const auto &filter : controller_->searchFilters())
+        if (!filter.macro.isEmpty()) options.macros[filter.macro.toCaseFolded().toStdString()] = filter.query.toStdString();
+    const int sortColumn = tableView_->horizontalHeader()->sortIndicatorSection();
+    const auto sortOrder = tableView_->horizontalHeader()->sortIndicatorOrder();
+    auto* indexController = controller_->indexController();
+    const auto previous = live ? model_->searchResultSet() : IndexController::SearchResultPtr{};
+    const auto started = std::chrono::steady_clock::now();
+    auto* watcher = new QFutureWatcher<IndexController::SearchResultPtr>(this);
+    connect(watcher, &QFutureWatcher<IndexController::SearchResultPtr>::finished,
+        this, [this, watcher, generation, cancelled, started] {
+            const auto results = watcher->result();
+            watcher->deleteLater();
+            std::erase_if(searchFutures_, [](const auto& future) { return future.isFinished(); });
+            if (generation != searchGeneration_ || cancelled->load(std::memory_order_relaxed)) return;
+            if (shouldDeferLiveRefresh()) { markLiveStructuralRefreshDirty(); return; }
+            if(results && !results->incremental)++fullSearchRuns_;
+            const auto selectedHandles = captureSelectedRecordHandles();
+            const auto currentHandle = captureCurrentRecordHandle();
+            auto* view = resultsStack_->currentWidget() == gridView_ ? static_cast<QAbstractItemView*>(gridView_) : tableView_;
+            const int vertical = view->verticalScrollBar()->value();
+            const int horizontal = view->horizontalScrollBar()->value();
+            const auto anchor = view->indexAt(QPoint(1,1));
+            const auto anchorHandle = model_->recordIdentityForRow(anchor.row());
+            const int anchorTop = anchor.isValid() ? view->visualRect(anchor).top() : 0;
+            model_->setSearchResultSet(results);
+            if (results && results->errorText) {
+                resultStatusValid_ = false;
+                statusBar()->showMessage(QStringLiteral("Invalid regex: %1").arg(*results->errorText));
+                return;
             }
-
-            model_->setSortedSearchResults(
-                {},
-                tableView_->horizontalHeader()->sortIndicatorSection(),
-                tableView_->horizontalHeader()->sortIndicatorOrder()
-            );
-
             restoreSelectedRecordHandles(selectedHandles, currentHandle);
-
-            std::chrono::duration<double> elapsed1 = end1 - start1;
-
-            statusBar()->showMessage(
-                QStringLiteral("Invalid regex: %1 (checked in %2s)")
-                    .arg(*regexResult.errorText)
-                    .arg(elapsed1.count(), 0, 'f', 4)
-            );
-
-            return;
-        }
-
-        results = std::move(regexResult.records);
-    } else {
-        results = controller_->indexController()->performTrigramSearch(
-            effectiveQuery.toStdString(),
-            IndexController::SearchOptions{
-                .matchCase = matchCaseEnabled_,
-                .matchWholeWord = matchWholeWordEnabled_,
-                .useRegex = false
+            view->doItemsLayout();
+            int restoredVertical = vertical;
+            if (anchorHandle) {
+                const int row = model_->rowForIdentity(*anchorHandle);
+                if (row >= 0) restoredVertical = view->verticalScrollBar()->value() + view->visualRect(model_->index(row,0)).top() - anchorTop;
             }
-        );
-    }
-
-    auto end1 = std::chrono::steady_clock::now();
-
-    auto start2 = std::chrono::steady_clock::now();
-    const int sortCol = tableView_->horizontalHeader()->sortIndicatorSection();
-    const Qt::SortOrder sortOrder = tableView_->horizontalHeader()->sortIndicatorOrder();
-
-    model_->setSortedSearchResults(
-        std::move(results),
-        sortCol,
-        sortOrder
-    );
-    restoreSelectedRecordHandles(selectedHandles, currentHandle);
-    auto end2 = std::chrono::steady_clock::now();
-
-    std::chrono::duration<double> elapsed1 = end1 - start1;
-    std::chrono::duration<double> elapsed2 = end2 - start2;
-    std::chrono::duration<double> elapsed = end2 - start1;
-
-    // Update status bar
-    statusBar()->showMessage(QString("%L1 objects found in %2s (search: %3s, sort: %4s)")
-        .arg(model_->rowCount())
-        .arg(elapsed.count(), 0, 'f', 4)
-        .arg(elapsed1.count(), 0, 'f', 4)
-        .arg(elapsed2.count(), 0, 'f', 4));
+            view->verticalScrollBar()->setValue(restoredVertical);
+            view->horizontalScrollBar()->setValue(horizontal);
+            lastSearchElapsedMs_ = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started).count();
+            resultStatusValid_ = true;
+            updateResultStatus();
+        });
+    std::erase_if(searchFutures_, [](const auto& future) { return future.isFinished(); });
+    auto future = QtConcurrent::run([indexController, query, options, sortColumn, sortOrder, cancelled, previous] {
+        return indexController->searchSorted(query, options, sortColumn, sortOrder, cancelled, previous);
+    });
+    searchFutures_.push_back(future);
+    watcher->setFuture(future);
 }
 
 int MainWindow::hoveredRow() const {
@@ -1595,13 +1914,17 @@ MainWindow::NewWindowState MainWindow::newWindowState() const
         .searchText = searchLine_ ? searchLine_->text() : QString(),
         .windowSize = size(),
         .columnWidths = std::move(columnWidths),
-        .splitterSizes = mainSplitter_ ? mainSplitter_->sizes() : QList<int>{},
+        .columnState = header ? header->saveState() : QByteArray(),
         .sortColumn = header ? header->sortIndicatorSection() : SearchResultColumn::Name,
         .sortOrder = header ? header->sortIndicatorOrder() : Qt::AscendingOrder,
         .matchCaseEnabled = matchCaseEnabled_,
         .matchWholeWordEnabled = matchWholeWordEnabled_,
         .regexEnabled = regexEnabled_,
-        .previewPaneVisible = previewPane_ != nullptr && previewPane_->isVisible(),
+        .matchPathEnabled = matchPathEnabled_,
+        .ignoreAccentsEnabled = ignoreAccentsEnabled_,
+        .kind = activeKind_,
+        .grid = resultsStack_->currentWidget() == gridView_,
+        .thumbnailSize = gridView_->thumbnailSize(),
     };
 }
 
@@ -1614,11 +1937,15 @@ void MainWindow::applyNewWindowState(const NewWindowState& state)
     matchCaseEnabled_ = state.matchCaseEnabled;
     matchWholeWordEnabled_ = state.matchWholeWordEnabled;
     regexEnabled_ = state.regexEnabled;
+    matchPathEnabled_ = state.matchPathEnabled;
+    ignoreAccentsEnabled_ = state.ignoreAccentsEnabled;
+    if (matchPathAct_) { QSignalBlocker block(matchPathAct_); matchPathAct_->setChecked(matchPathEnabled_); }
+    if (ignoreAccentsAct_) { QSignalBlocker block(ignoreAccentsAct_); ignoreAccentsAct_->setChecked(ignoreAccentsEnabled_); }
 
-    setPreviewPaneVisible(state.previewPaneVisible);
-    if (state.previewPaneVisible && !state.splitterSizes.isEmpty() && mainSplitter_) {
-        mainSplitter_->setSizes(state.splitterSizes);
-    }
+    activeKind_ = state.kind;
+    for (auto* button : kindButtons_) button->setChecked(button->property("kind").toString() == activeKind_);
+    gridView_->setThumbnailSize(state.thumbnailSize);
+    setGridView(state.grid);
 
     if (matchCaseAct_) {
         const QSignalBlocker blocker(matchCaseAct_);
@@ -1648,8 +1975,16 @@ void MainWindow::applyNewWindowState(const NewWindowState& state)
     updateSearchLineFilterHint();
 
     if (tableView_ && tableView_->horizontalHeader()) {
-        tableView_->horizontalHeader()->setSortIndicator(state.sortColumn, state.sortOrder);
-        lastSortSection_ = state.sortColumn;
+        // Header state includes its sort indicator; restore the carried layout
+        // before applying the independently selected new-window sort policy.
+        restoreColumnState(state.columnState);
+        const int sortColumn = SearchResultColumn::isIndexSortable(state.sortColumn)
+            ? state.sortColumn : int(SearchResultColumn::Name);
+        tableView_->horizontalHeader()->setSortIndicator(sortColumn, state.sortOrder);
+        lastSortSection_ = sortColumn;
+        ensureSortableSortColumn();
+        gridView_->setSortState(tableView_->horizontalHeader()->sortIndicatorSection(),
+                                tableView_->horizontalHeader()->sortIndicatorOrder());
         syncSortMenuActions();
 
         if (static_cast<int>(state.columnWidths.size()) == SearchResultColumn::Count) {
@@ -1690,6 +2025,9 @@ int MainWindow::preferredLiveRefreshIntervalMs() const
 
 bool MainWindow::shouldDeferLiveRefresh() const
 {
+    if (!contextRows_.empty() || QApplication::activeModalWidget() || QApplication::activePopupWidget()) return true;
+    for(auto* view : {static_cast<QAbstractItemView*>(tableView_),static_cast<QAbstractItemView*>(gridView_)})
+        if(view)for(auto* editor:view->findChildren<QLineEdit*>())if(editor->isVisible())return true;
     if (!isVisible() ||
         isMinimized() ||
         windowState().testFlag(Qt::WindowMinimized)) {
@@ -1721,61 +2059,14 @@ void MainWindow::refresh() {
     liveStructuralRefreshDirty_ = false;
     liveMetadataRefreshDirty_ = false;
 
-    updateSearch(searchLine_->text());
+    updateSearch(searchLine_->text(),true);
 }
 
 void MainWindow::refreshLiveMetadata()
 {
-    if (shouldDeferLiveRefresh()) {
-        markLiveMetadataRefreshDirty();
-        return;
-    }
-
+    if (shouldDeferLiveRefresh()) { markLiveMetadataRefreshDirty(); return; }
     liveMetadataRefreshDirty_ = false;
-
-    if (!model_ || !tableView_ || model_->rowCount() <= 0) {
-        return;
-    }
-
-    const int sortColumn = tableView_->horizontalHeader()->sortIndicatorSection();
-    const Qt::SortOrder sortOrder = tableView_->horizontalHeader()->sortIndicatorOrder();
-
-    if (sortColumn == SearchResultColumn::Size ||
-        sortColumn == SearchResultColumn::DateModified) {
-        const std::vector<IndexController::RecordHandle> selectedHandles =
-            captureSelectedRecordHandles();
-        const std::optional<IndexController::RecordHandle> currentHandle =
-            captureCurrentRecordHandle();
-
-        // Metadata-only updates can affect Size and Modified Date ordering, but
-        // they do not affect search membership. Re-sort the existing result set
-        // instead of doing a full refresh/search.
-        model_->sort(sortColumn, sortOrder);
-        restoreSelectedRecordHandles(selectedHandles, currentHandle);
-        return;
-    }
-
-    const QRect visibleRect = tableView_->viewport()->rect();
-    int firstVisibleRow = tableView_->rowAt(visibleRect.top());
-    int lastVisibleRow = tableView_->rowAt(visibleRect.bottom());
-
-    if (firstVisibleRow < 0) {
-        firstVisibleRow = tableView_->indexAt(QPoint(0, 0)).row();
-    }
-
-    if (lastVisibleRow < 0) {
-        lastVisibleRow = tableView_->indexAt(QPoint(0, visibleRect.bottom())).row();
-    }
-
-    if (firstVisibleRow < 0) {
-        firstVisibleRow = 0;
-    }
-
-    if (lastVisibleRow < 0) {
-        lastVisibleRow = std::min(model_->rowCount() - 1, firstVisibleRow + 100);
-    }
-
-    model_->notifyRowsDataChanged(firstVisibleRow, lastVisibleRow);
+    updateSearch(searchLine_->text(),true);
 }
 
 void MainWindow::refreshSearchHighlighting()
@@ -1834,7 +2125,19 @@ void MainWindow::resetSearchStateAndFocus()
     activeSearchFilterId_.clear();
     activeSearchFilterName_.clear();
     activeSearchFilter_.clear();
+    activeKind_.clear();
+    for (auto* b : kindButtons_) b->setChecked(false);
 
+    matchPathEnabled_ = false; ignoreAccentsEnabled_ = false;
+    if (matchPathAct_) { QSignalBlocker b(matchPathAct_); matchPathAct_->setChecked(false); }
+    if (ignoreAccentsAct_) { QSignalBlocker b(ignoreAccentsAct_); ignoreAccentsAct_->setChecked(false); }
+    if (searchContentAct_) { QSignalBlocker b(searchContentAct_); searchContentAct_->setChecked(false); }
+    {
+        Preferences preferences;
+        const Preferences::Batch batch(preferences);
+        for (const auto &key : {"matchCase","wholeWord","regex","matchPath","ignoreAccents","searchContent"})
+            preferences.setSearchOption(key, false);
+    }
     matchCaseEnabled_ = false;
     matchWholeWordEnabled_ = false;
     regexEnabled_ = false;
@@ -1906,6 +2209,16 @@ void MainWindow::changeEvent(QEvent* event)
 {
     QMainWindow::changeEvent(event);
 
+    if ((event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) && filterDropdown_) {
+        // The "Manage Filters..." hint stores a brush; follow live light/dark switches.
+        // The window's palette is already the new one here; the dropdown (a child)
+        // only receives its own PaletteChange after this, so it still has the old one.
+        const QBrush hint = palette().brush(QPalette::PlaceholderText);
+        for (int i = 0; i < filterDropdown_->count(); ++i)
+            if (filterDropdown_->itemData(i, FilterDropdownKindRole).toInt() == FilterDropdownKindManageFilters)
+                filterDropdown_->setItemData(i, hint, Qt::ForegroundRole);
+    }
+
     if (event->type() != QEvent::WindowStateChange) {
         return;
     }
@@ -1913,10 +2226,35 @@ void MainWindow::changeEvent(QEvent* event)
     refreshDirtyLiveUpdatesIfNeeded();
 }
 
+void MainWindow::saveWindowPreferences() const
+{
+    Preferences preferences;
+    saveWindowPreferences(preferences);
+}
+
+void MainWindow::saveWindowPreferences(Preferences& preferences) const
+{
+    const Preferences::Batch batch(preferences); // one flush for all of these
+    const auto* header = tableView_->horizontalHeader();
+    preferences.saveWindowState({saveGeometry(), header->saveState(),
+        header->sortIndicatorSection(), header->sortIndicatorOrder(),
+        resultsStack_->currentWidget() == gridView_, gridView_->thumbnailSize()});
+    // Options may have been applied by a bookmark or a carried window state,
+    // not just their menu actions. Search text, kind and filter stay transient.
+    preferences.setSearchOption("matchCase", matchCaseEnabled_);
+    preferences.setSearchOption("wholeWord", matchWholeWordEnabled_);
+    preferences.setSearchOption("regex", regexEnabled_);
+    preferences.setSearchOption("matchPath", matchPathEnabled_);
+    preferences.setSearchOption("ignoreAccents", ignoreAccentsEnabled_);
+    if (searchContentAct_) preferences.setSearchOption("searchContent", searchContentAct_->isChecked());
+}
+
 void MainWindow::closeEvent(QCloseEvent* event)
 {
-    if (controller_) {
-        controller_->maybeShowCloseToTrayNoticeForClosingWindow(this);
+    // Closing the last window quits, and the quit saves this window (last,
+    // so its state wins) together with any others in one settings flush.
+    if (!controller_ || !controller_->closeSearchWindow(this)) {
+        saveWindowPreferences();
     }
 
     QMainWindow::closeEvent(event);
@@ -2190,17 +2528,24 @@ void MainWindow::updateSearchLineFilterHint()
                     "  screenshot[0-9]{4}      screenshot followed by four digits\n"
                     "  holiday\\.(png|jpg)$     holiday image files\n"
                     "  .*(draft|final)\\.pdf$   draft or final PDFs\n\n"
-                    "Filters such as files:, folders:, ext:mp4, ext:wav;mp3, or a custom filter macro such as audio: can still be used."
+                    "Filters such as files:, folders:, ext:mp4, ext:wav;mp3, or a custom filter macro such as audio: can still be used.\n\n"
+                    "Help > Search Syntax & Shortcuts lists everything."
                 )
                 : QStringLiteral(
-                    "Search indexed file names.\n\n"
-                    "Use spaces for AND search:\n"
-                    "  my holiday       matches names containing both words anywhere\n\n"
-                    "Use double quotes for exact phrases:\n"
-                    "  \"my holiday\"     matches that exact substring\n"
-                    "  \" \"              matches names containing a space\n\n"
-                    "Use \\\" to search for a literal quote character.\n\n"
-                    "You can use filters such as files:, folders:, ext:mp4, ext:wav;mp3, or a custom filter macro such as audio:."
+                    "Search indexed file names (anywhere in the name).\n\n"
+                    "  a b          both (space = AND)\n"
+                    "  a|b          either (OR)\n"
+                    "  !a           not containing a (NOT)\n"
+                    "  <a|b> c      group with < >\n"
+                    "  \"a b\"        exact phrase; \\\" is a literal quote\n"
+                    "  *.mkv  a?c   wildcards match the whole name\n"
+                    "  /mnt/x/**/*.jpg   a / matches the full path; ** crosses folders\n\n"
+                    "Functions:\n"
+                    "  ext:jpg;png  size:>10mb  dm:today  dc:2026-01-01\n"
+                    "  attrib:h  parent:/mnt/x/  len:>40  depth:2\n"
+                    "  dupe:size (or name, dm)  file:  folder:  content:text\n"
+                    "  (content: needs Search > Words Inside Documents)\n\n"
+                    "Help > Search Syntax & Shortcuts lists everything."
                 )
         );
         updateFilterChip();
@@ -2367,6 +2712,29 @@ void MainWindow::updateSearchOptionChips()
         }
     }
 
+    // Compact chips for the remaining modifiers: "<label>  ×", hidden when off.
+    auto setChip = [](QToolButton* chip, bool active, const QString& label, const QString& optionName) {
+        if (!chip) return;
+        chip->setVisible(active);
+        chip->setText(active ? QStringLiteral("%1  ×").arg(label) : QString());
+        chip->setToolTip(active ? QStringLiteral("Search option enabled: %1\n\nClick to turn off %1.").arg(optionName)
+                                : QString());
+    };
+    setChip(matchPathChip_, matchPathEnabled_, QStringLiteral("Path"), QStringLiteral("Match Path"));
+    setChip(ignoreAccentsChip_, ignoreAccentsEnabled_, QStringLiteral("Accents"), QStringLiteral("Ignore Accents"));
+    setChip(searchContentChip_, searchContentAct_ && searchContentAct_->isChecked(), QStringLiteral("Content"),
+            QStringLiteral("Words Inside Documents"));
+
+    if (kindChip_) {
+        QString kindLabel = activeKind_;
+        for (const auto* button : kindButtons_)
+            if (button->property("kind").toString() == activeKind_) kindLabel = button->text();
+        kindChip_->setVisible(!activeKind_.isEmpty());
+        kindChip_->setText(activeKind_.isEmpty() ? QString() : QStringLiteral("%1  ×").arg(menuTextFromUserText(kindLabel)));
+        kindChip_->setToolTip(activeKind_.isEmpty() ? QString()
+            : QStringLiteral("Showing only: %1\n\nClick to show all kinds.").arg(kindLabel));
+    }
+
     updateChipSpacing();
 }
 
@@ -2388,6 +2756,18 @@ void MainWindow::updateSearchMenuTitle()
 
     if (regexEnabled_) {
         activeOptions << QStringLiteral("Regex");
+    }
+
+    if (matchPathEnabled_) {
+        activeOptions << QStringLiteral("Match Path");
+    }
+
+    if (ignoreAccentsEnabled_) {
+        activeOptions << QStringLiteral("Ignore Accents");
+    }
+
+    if (searchContentAct_ && searchContentAct_->isChecked()) {
+        activeOptions << QStringLiteral("Words Inside Documents");
     }
 
     if (activeOptions.isEmpty()) {
@@ -2414,6 +2794,10 @@ void MainWindow::updateChipSpacing()
         matchCaseChip_,
         matchWholeWordChip_,
         regexChip_,
+        matchPathChip_,
+        ignoreAccentsChip_,
+        searchContentChip_,
+        kindChip_,
         filterChip_
     };
 
@@ -2491,78 +2875,6 @@ void MainWindow::refreshDirtyLiveUpdatesIfNeeded()
     }
 }
 
-void MainWindow::setPreviewPaneVisible(bool visible)
-{
-    if (togglePreviewAct_ && togglePreviewAct_->isChecked() != visible) {
-        const QSignalBlocker blocker(togglePreviewAct_);
-        togglePreviewAct_->setChecked(visible);
-    }
-
-    if (previewPane_) {
-        previewPane_->setVisible(visible);
-        if (visible) {
-            if (mainSplitter_) {
-                QList<int> sizes = mainSplitter_->sizes();
-                int total = 0;
-                if (sizes.size() >= 2) {
-                    total = sizes[0] + sizes[1];
-                }
-                if (total <= 0) {
-                    total = width() > 0 ? width() : 1200;
-                }
-
-                // If the pane was collapsed or uninitialized, assign proper width
-                if (sizes.size() < 2 || sizes[1] <= 0) {
-                    const int previewWidth = std::max(280, total / 3);
-                    mainSplitter_->setSizes({total - previewWidth, previewWidth});
-                }
-            }
-            updatePreview();
-        }
-    }
-
-    if (controller_ && controller_->showPreviewPane() != visible) {
-        controller_->setShowPreviewPane(visible);
-    }
-}
-
-void MainWindow::updatePreview()
-{
-    if (!previewPane_ || !previewPane_->isVisible()) {
-        return;
-    }
-
-    if (!tableView_ || !tableView_->selectionModel() || !model_) {
-        previewPane_->clearPreview(QStringLiteral("No item selected"));
-        return;
-    }
-
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-    if (selectedRows.isEmpty()) {
-        previewPane_->clearPreview(QStringLiteral("No item selected"));
-        return;
-    }
-
-    if (selectedRows.size() > 1) {
-        previewPane_->clearPreview(QStringLiteral("Multiple items selected"));
-        return;
-    }
-
-    const int row = selectedRows.first().row();
-    if (!model_->isMountedRow(row)) {
-        previewPane_->showUnmounted();
-        return;
-    }
-
-    const std::optional<QUrl> url = model_->localUrlForRow(row);
-    if (!url || !url->isValid()) {
-        previewPane_->clearPreview(QStringLiteral("Unable to locate file"));
-        return;
-    }
-
-    previewPane_->previewUrl(*url, model_->previewMetadataForRow(row));
-}
-
 void MainWindow::handleSortSectionClicked(int section)
 {
     if (!tableView_ || !model_ || !controller_) {
@@ -2571,6 +2883,12 @@ void MainWindow::handleSortSectionClicked(int section)
 
     auto* header = tableView_->horizontalHeader();
     if (!header) {
+        return;
+    }
+
+    if (!SearchResultColumn::isIndexSortable(section)) {
+        // The sort indicator guard already put the indicator back.
+        syncSortMenuActions();
         return;
     }
 
@@ -2704,6 +3022,7 @@ void MainWindow::syncSortMenuActions()
     setCheckedBlocked(sortByPathAct_, column == SearchResultColumn::Path);
     setCheckedBlocked(sortBySizeAct_, column == SearchResultColumn::Size);
     setCheckedBlocked(sortByDateModifiedAct_, column == SearchResultColumn::DateModified);
+    for (auto* action : sortColumnActionGroup_->actions()) if (action->data().isValid()) setCheckedBlocked(action, action->data().toInt() == column);
     setCheckedBlocked(sortAscendingAct_, order == Qt::AscendingOrder);
     setCheckedBlocked(sortDescendingAct_, order == Qt::DescendingOrder);
 }
@@ -2815,6 +3134,7 @@ void MainWindow::setMatchCaseEnabled(bool enabled)
     }
 
     matchCaseEnabled_ = enabled;
+    Preferences().setSearchOption("matchCase",enabled);
 
     if (matchCaseAct_ && matchCaseAct_->isChecked() != enabled) {
         const QSignalBlocker blocker(matchCaseAct_);
@@ -2837,6 +3157,7 @@ void MainWindow::setMatchWholeWordEnabled(bool enabled)
     }
 
     matchWholeWordEnabled_ = enabled;
+    Preferences().setSearchOption("wholeWord",enabled);
 
     if (matchWholeWordAct_ && matchWholeWordAct_->isChecked() != enabled) {
         const QSignalBlocker blocker(matchWholeWordAct_);
@@ -2855,6 +3176,7 @@ void MainWindow::setRegexEnabled(bool enabled)
     }
 
     regexEnabled_ = enabled;
+    Preferences().setSearchOption("regex",enabled);
 
     if (regexAct_ && regexAct_->isChecked() != enabled) {
         const QSignalBlocker blocker(regexAct_);
@@ -2863,6 +3185,7 @@ void MainWindow::setRegexEnabled(bool enabled)
 
     if (regexEnabled_ && matchWholeWordEnabled_) {
         matchWholeWordEnabled_ = false;
+        Preferences().setSearchOption("wholeWord", false);
 
         if (matchWholeWordAct_) {
             const QSignalBlocker blocker(matchWholeWordAct_);
@@ -2960,23 +3283,34 @@ QString MainWindow::actionTextForOpenableCount(
     return pluralCountedText.arg(openableCount);
 }
 
-std::vector<IndexController::RecordHandle> MainWindow::captureSelectedRecordHandles() const
+std::vector<FileModel::RecordIdentity> MainWindow::captureSelectedRecordHandles() const
 {
-    std::vector<IndexController::RecordHandle> handles;
+    std::vector<FileModel::RecordIdentity> handles;
 
     if (!tableView_ || !tableView_->selectionModel() || !model_) {
         return handles;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-    handles.reserve(static_cast<std::size_t>(selectedRows.size()));
-
-    for (const QModelIndex& index : selectedRows) {
-        if (!index.isValid()) {
+    // Rows come straight from the selection ranges (whole rows: the view
+    // selects rows), never a QModelIndexList of every selected cell.
+    std::vector<int> rows;
+    for (const QItemSelectionRange& range : tableView_->selectionModel()->selection()) {
+        if (!range.isValid()) {
             continue;
         }
+        for (int row = range.top(); row <= range.bottom(); ++row) {
+            rows.push_back(row);
+        }
+    }
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
 
-        if (std::optional<IndexController::RecordHandle> handle = model_->recordHandleForRow(index.row())) {
+    // A huge selection keeps only handles, so a live refresh does not build
+    // name and path strings for every selected row (see LargeSelectionRows).
+    const bool large = rows.size() > FileModel::LargeSelectionRows;
+    handles.reserve(rows.size());
+    for (const int row : rows) {
+        if (auto handle = large ? model_->handleIdentityForRow(row) : model_->recordIdentityForRow(row)) {
             handles.push_back(*handle);
         }
     }
@@ -2984,7 +3318,7 @@ std::vector<IndexController::RecordHandle> MainWindow::captureSelectedRecordHand
     return handles;
 }
 
-std::optional<IndexController::RecordHandle> MainWindow::captureCurrentRecordHandle() const
+std::optional<FileModel::RecordIdentity> MainWindow::captureCurrentRecordHandle() const
 {
     if (!tableView_ || !model_) {
         return std::nullopt;
@@ -2996,12 +3330,12 @@ std::optional<IndexController::RecordHandle> MainWindow::captureCurrentRecordHan
         return std::nullopt;
     }
 
-    return model_->recordHandleForRow(currentIndex.row());
+    return model_->recordIdentityForRow(currentIndex.row());
 }
 
 void MainWindow::restoreSelectedRecordHandles(
-    const std::vector<IndexController::RecordHandle>& selectedHandles,
-    const std::optional<IndexController::RecordHandle>& currentHandle
+    const std::vector<FileModel::RecordIdentity>& selectedHandles,
+    const std::optional<FileModel::RecordIdentity>& currentHandle
 ) {
     if (!tableView_ || !tableView_->selectionModel() || !model_) {
         return;
@@ -3025,21 +3359,23 @@ void MainWindow::restoreSelectedRecordHandles(
 
     QItemSelection selection;
 
-    for (const IndexController::RecordHandle& handle : selectedHandles) {
-        const int row = model_->rowForRecordHandle(handle);
+    // Resolve the current item in the same pass as the selection.
+    auto identities = selectedHandles;
+    if (currentHandle) identities.push_back(*currentHandle);
+    const auto resolvedRows = model_->rowsForIdentities(identities);
 
-        if (row < 0) {
-            continue;
-        }
-
-        const QModelIndex left = model_->index(row, 0);
-        const QModelIndex right = model_->index(row, model_->columnCount() - 1);
-
-        if (!left.isValid() || !right.isValid()) {
-            continue;
-        }
-
-        selection.select(left, right);
+    // Contiguous rows become one range, so a huge restored selection stays cheap.
+    std::vector<int> rows;
+    rows.reserve(selectedHandles.size());
+    for (std::size_t i = 0; i < selectedHandles.size(); ++i)
+        if (resolvedRows[i] >= 0 && resolvedRows[i] < model_->rowCount()) rows.push_back(resolvedRows[i]);
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    for (std::size_t i = 0; i < rows.size();) {
+        std::size_t j = i;
+        while (j + 1 < rows.size() && rows[j + 1] == rows[j] + 1) ++j;
+        selection.select(model_->index(rows[i], 0), model_->index(rows[j], model_->columnCount() - 1));
+        i = j + 1;
     }
 
     if (selection.isEmpty()) {
@@ -3050,7 +3386,7 @@ void MainWindow::restoreSelectedRecordHandles(
     selectionModel->select(selection, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 
     if (currentHandle) {
-        const int currentRow = model_->rowForRecordHandle(*currentHandle);
+        const int currentRow = resolvedRows.back();
 
         if (currentRow >= 0) {
             const QModelIndex restoredCurrentIndex = model_->index(currentRow, 0);
@@ -3072,7 +3408,6 @@ void MainWindow::restoreSelectedRecordHandles(
         tableView_->horizontalScrollBar()->setValue(horizontalScrollValue);
     }
 
-    updatePreview();
 }
 
 #ifdef KERYTHING_ENABLE_MEMORY_STATS
@@ -3080,7 +3415,7 @@ void MainWindow::showMemoryStats()
 {
     auto* dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(QStringLiteral("Kerything Memory Statistics"));
+    dialog->setWindowTitle(QStringLiteral("Everything Memory Statistics"));
     dialog->resize(1000, 750);
 
     auto* layout = new QVBoxLayout(dialog);
@@ -3094,7 +3429,7 @@ void MainWindow::showMemoryStats()
         QString text;
         QTextStream out(&text);
 
-        out << "Kerything Memory Statistics\n";
+        out << "Everything Memory Statistics\n";
         out << "===========================\n\n";
         out << "Notes:\n";
         out << "  - Vector figures use capacity, not just size.\n";
@@ -3149,7 +3484,7 @@ void MainWindow::showSearchBenchmark()
 {
     auto* dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(QStringLiteral("Kerything Search Benchmark"));
+    dialog->setWindowTitle(QStringLiteral("Everything Search Benchmark"));
     dialog->resize(1200, 800);
 
     auto* layout = new QVBoxLayout(dialog);
@@ -3185,7 +3520,7 @@ void MainWindow::showSearchBenchmark()
         static constexpr int WarmupIterations = 5;
         static constexpr int MeasuredIterations = 50;
 
-        out << "Kerything Search Benchmark\n";
+        out << "Everything Search Benchmark\n";
         out << "==========================\n\n";
         out << "Notes:\n";
         out << "  - This benchmark measures search collection only.\n";
@@ -3447,12 +3782,12 @@ void MainWindow::showAbout()
         QStringLiteral("Copyright © 2026 Reikooters")
     );
 
-    aboutData.setOtherText(QStringLiteral("Release date: %1").arg(KerythingVersion::ReleaseDate));
-    aboutData.setHomepage(QStringLiteral("https://github.com/Reikooters/kerything"));
-    aboutData.setBugAddress("https://github.com/Reikooters/kerything/issues");
+    aboutData.setOtherText(QStringLiteral("Forked from Kerything by Reikooters (release date: %1). Thumbnail handling adapted from Flea (MIT).").arg(KerythingVersion::ReleaseDate));
+    aboutData.setHomepage(QStringLiteral("https://github.com/lindsboggs/everything-linux"));
+    aboutData.setBugAddress("https://github.com/lindsboggs/everything-linux/issues");
     aboutData.addAuthor(
         QStringLiteral("Reikooters"),
-        QStringLiteral("Developer"),
+        QStringLiteral("Original Kerything developer"),
         QString(),
         QStringLiteral("https://github.com/Reikooters")
     );
@@ -3464,16 +3799,17 @@ void MainWindow::showAbout()
 #else
     QMessageBox::about(
         this,
-        QStringLiteral("About Kerything"),
+        QStringLiteral("About Everything"),
         QStringLiteral(
-            "<h3>Kerything</h3>"
+            "<h3>Everything</h3><p>Forked from <a href=\"https://github.com/Reikooters/kerything\">Kerything</a> by Reikooters.</p>"
+            "<p>Thumbnail handling adapted from <a href=\"https://github.com/thisisgm/flea\">Flea</a> (MIT).</p>"
             "<p>Fast file search for Linux block devices, inspired by the Windows utility \"Everything\" by Voidtools.</p>"
             "<p>Version %1<br>"
-            "Release date: %2</p>"
-            "<p>Copyright &copy; 2026 Reikooters</p>"
-            "<p><a href=\"https://github.com/Reikooters/kerything\">"
-            "https://github.com/Reikooters/kerything"
-            "</a></p>"
+            "Upstream Kerything release date: %2</p>"
+            "<p>Copyright &copy; 2026 Reikooters; Everything for Linux contributors</p>"
+            "<p><a href=\"https://github.com/lindsboggs/everything-linux\">"
+            "https://github.com/lindsboggs/everything-linux"
+            "</a> &middot; <a href=\"https://github.com/lindsboggs/everything-linux/issues\">Report an Issue</a></p>"
             "<p>Licensed under the GNU General Public License v3.0 or later.</p>"
             "%3"
         ).arg(
@@ -3485,33 +3821,109 @@ void MainWindow::showAbout()
 #endif
 }
 
+void MainWindow::showSearchSyntaxHelp()
+{
+    // One reusable, non-modal dialog per window, created on first use.
+    constexpr auto objectName = "searchSyntaxHelpDialog";
+    if (auto* existing = findChild<QDialog*>(QLatin1StringView(objectName), Qt::FindDirectChildrenOnly)) {
+        existing->show();
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
+
+    auto* dialog = new QDialog(this);
+    dialog->setObjectName(QLatin1StringView(objectName));
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(QStringLiteral("Search Syntax & Shortcuts"));
+    dialog->resize(640, 720);
+
+    auto* text = new QTextBrowser(dialog);
+    text->setOpenExternalLinks(false);
+    text->setHtml(QStringLiteral(R"HTML(
+<h3>Search syntax</h3>
+<p>Terms match anywhere in the file name; an empty box shows nothing and <code>*.*</code> shows everything.</p>
+<table cellspacing="0" cellpadding="3">
+<tr><td><code>holiday photo</code></td><td>both terms (space = AND)</td></tr>
+<tr><td><code>mkv|mp4</code></td><td>either term (OR binds tighter than AND)</td></tr>
+<tr><td><code>invoice !2024</code></td><td>NOT: exclude names containing 2024</td></tr>
+<tr><td><code>&lt;invoice 2024&gt;|vacation</code></td><td>group terms with &lt; &gt;</td></tr>
+<tr><td><code>"Program Files"</code></td><td>exact phrase, spaces included; <code>\"</code> is a literal quote</td></tr>
+<tr><td><code>*.mkv</code> &nbsp; <code>a?b*</code></td><td>wildcards match the whole name: <code>*</code> any run, <code>?</code> one character</td></tr>
+<tr><td><code>/mnt/data/</code></td><td>a term with <code>/</code> matches the full path</td></tr>
+<tr><td><code>/mnt/data/**/a*.mkv</code></td><td><code>**</code> crosses folders; <code>*</code> stops at <code>/</code></td></tr>
+</table>
+
+<h3>Functions</h3>
+<table cellspacing="0" cellpadding="3">
+<tr><td><code>ext:jpg;png</code></td><td>extension list</td></tr>
+<tr><td><code>file:</code> &nbsp; <code>folder:</code></td><td>files only / folders only</td></tr>
+<tr><td><code>size:&gt;1gb</code> &nbsp; <code>size:10mb..100mb</code></td><td>size; compare with = &lt; &lt;= &gt; &gt;= or a range</td></tr>
+<tr><td><code>dm:today</code> &nbsp; <code>dm:&gt;=2026-01-01</code></td><td>date modified (today, yesterday, thisweek, lastmonth, thisyear, a month name, 3days, a date or a range)</td></tr>
+<tr><td><code>dc:2026-01-01</code></td><td>date created, same values as dm:</td></tr>
+<tr><td><code>attrib:h</code></td><td>attributes: d folder, l symlink, h hidden, s system, r read-only</td></tr>
+<tr><td><code>parent:/mnt/data/</code></td><td>direct children of a folder (also infolder:, nosubfolders:)</td></tr>
+<tr><td><code>path:Windows</code></td><td>match the term against the full path</td></tr>
+<tr><td><code>len:&gt;40</code></td><td>name length in characters</td></tr>
+<tr><td><code>depth:2</code> &nbsp; <code>root:</code></td><td>folder depth (top level is 1); root: = top level</td></tr>
+<tr><td><code>dupe:</code> &nbsp; <code>dupe:size</code> &nbsp; <code>dupe:dm</code></td><td>duplicates by name (default), size or date modified</td></tr>
+<tr><td><code>startwith:</code> &nbsp; <code>endwith:</code> &nbsp; <code>wfn:</code></td><td>name starts / ends with, or equals, the value</td></tr>
+<tr><td><code>case:</code> &nbsp; <code>regex:</code> &nbsp; <code>ww:</code></td><td>match case, RE2 regex, whole words for one term</td></tr>
+<tr><td><code>count:100</code></td><td>at most 100 results</td></tr>
+<tr><td><code>content:"some words"</code></td><td>words inside documents, read at search time (needs Search &gt; Words Inside Documents)</td></tr>
+<tr><td><code>audio:</code> <code>video:</code> <code>image:</code> <code>doc:</code> <code>zip:</code> <code>exe:</code></td><td>filter macros (editable in Preferences)</td></tr>
+</table>
+
+<h3>Shortcuts</h3>
+<table cellspacing="0" cellpadding="3">
+<tr><td>Ctrl+F, Ctrl+L, Alt+D</td><td>focus the search box</td></tr>
+<tr><td>Ctrl+Esc, Shift+Alt+Backspace</td><td>reset search</td></tr>
+<tr><td>Ctrl+Space</td><td>search history</td></tr>
+<tr><td>Ctrl+I / Ctrl+B / Ctrl+R</td><td>match case / whole word / regex</td></tr>
+<tr><td>Enter</td><td>open</td></tr>
+<tr><td>Ctrl+Enter</td><td>show in file manager</td></tr>
+<tr><td>Ctrl+C</td><td>copy files</td></tr>
+<tr><td>Ctrl+Shift+C</td><td>copy name</td></tr>
+<tr><td>Ctrl+Alt+C</td><td>copy full path</td></tr>
+<tr><td>F2</td><td>rename</td></tr>
+<tr><td>Del / Shift+Del</td><td>move to trash / delete permanently</td></tr>
+<tr><td>Ctrl+D</td><td>bookmark this search</td></tr>
+<tr><td>Ctrl+H</td><td>show hidden files</td></tr>
+<tr><td>Ctrl+G</td><td>thumbnail grid / details list</td></tr>
+<tr><td>Ctrl+= / Ctrl+- / Ctrl+0</td><td>zoom in / out / reset</td></tr>
+<tr><td>Ctrl+1 &hellip; Ctrl+4</td><td>sort by name, path, size, date modified</td></tr>
+<tr><td>F5</td><td>refresh indexes</td></tr>
+<tr><td>Ctrl+N / Ctrl+W / Ctrl+Q</td><td>new window / close window / quit</td></tr>
+</table>
+)HTML"));
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
+
+    auto* layout = new QVBoxLayout(dialog);
+    layout->addWidget(text);
+    layout->addWidget(buttons);
+
+    dialog->show();
+}
+
 void MainWindow::contextMenuEvent(QContextMenuEvent *event)
 {
     if (!tableView_ || !tableView_->selectionModel()) {
         return;
     }
 
-    // Map the position correctly to the viewport
-    // This ensures the row index is perfectly aligned with the mouse
-    const QPoint viewportPos = tableView_->viewport()->mapFrom(this, event->pos());
-    const QModelIndex clickIndex = tableView_->indexAt(viewportPos);
-
-    // If user clicks empty space, don't show the full file menu
-    if (!clickIndex.isValid()) {
-        return;
-    }
-
-    // If the user right-clicks an item that ISN'T selected,
-    // select it and clear the old selection (standard file manager behavior).
-    if (!tableView_->selectionModel()->isSelected(clickIndex)) {
-        tableView_->setCurrentIndex(clickIndex);
-        tableView_->selectionModel()->select(
-            clickIndex,
-            QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows
-        );
-    }
-
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
+    auto* view = resultsStack_->currentWidget() == gridView_ ? static_cast<QAbstractItemView*>(gridView_) : tableView_;
+    // Only right-clicks on the visible results open the file menu: indexAt() maps any
+    // point (status bar, header, kind buttons) to some row, possibly an off-screen one.
+    const QPoint viewportPos = view->viewport()->mapFromGlobal(event->globalPos());
+    if (!view->viewport()->rect().contains(viewportPos)) return;
+    const auto clickIndex = view->indexAt(viewportPos);
+    if (!clickIndex.isValid()) return;
+    contextRows_ = tableView_->selectionModel()->isSelected(clickIndex)
+        ? tableView_->selectionModel()->selectedRows() : QModelIndexList{clickIndex};
+    if (updateActionStates_) updateActionStates_();
+    const auto selectedRows = contextRows_;
     const qsizetype mountedCount = model_ ? model_->mountedRowCount(selectedRows) : 0;
 
 #ifdef KERYTHING_WITH_KF6
@@ -3547,16 +3959,31 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
     menu.addAction(findChild<QAction*>(QStringLiteral("openAction")));
     menu.addAction(findChild<QAction*>(QStringLiteral("openLocationAction")));
 
-    QAction* terminalAction = findChild<QAction*>(QStringLiteral("openTerminalAction"));
-    if (terminalAction) {
-        menu.addAction(terminalAction);
-    }
-
 #ifdef KERYTHING_WITH_KF6
     if (hasKdeItems) {
         kdeFileActions.insertOpenWithActionsTo(nullptr, &menu, QStringList());
     }
+#else
+    if (selectedRows.size() == 1 && model_) {
+        if (const auto url = model_->localUrlForRow(selectedRows.first().row())) {
+            addOpenWithMenu(menu, url->toLocalFile());
+        }
+    }
 #endif
+
+    // Folder drill-down: scope the search to the right-clicked (mounted) folder.
+    if (selectedRows.size() == 1 && model_) {
+        const int row = selectedRows.first().row();
+        const auto info = model_->rowInfo(row);
+        const auto url = model_->localUrlForRow(row);
+        if (info && info->isDirectory && url) {
+            auto* searchHere = menu.addAction(QIcon::fromTheme(QStringLiteral("system-search")),
+                                              QStringLiteral("Search in This Folder"));
+            searchHere->setStatusTip(QStringLiteral("Limit the search to this folder and its subfolders"));
+            connect(searchHere, &QAction::triggered, this,
+                    [this, path = url->toLocalFile()] { searchInFolder(path); });
+        }
+    }
 
     if (!selectedRows.isEmpty() && mountedCount == 0) {
         menu.addSeparator();
@@ -3569,10 +3996,13 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
     }
 
     menu.addSeparator();
+    for (auto name : {"renameAction", "trashAction", "deleteAction"}) menu.addAction(findChild<QAction*>(name));
+    menu.addSeparator();
 
     menu.addAction(findChild<QAction*>(QStringLiteral("copyFilesAction")));
     menu.addAction(findChild<QAction*>(QStringLiteral("copyFileNamesAction")));
     menu.addAction(findChild<QAction*>(QStringLiteral("copyPathsAction")));
+    menu.addAction(findChild<QAction*>(QStringLiteral("copyShellPathsAction")));
     menu.addAction(findChild<QAction*>(QStringLiteral("copyParentPathsAction")));
 
 #ifdef KERYTHING_WITH_KF6
@@ -3591,6 +4021,9 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
 #endif
 
     menu.exec(event->globalPos());
+    contextRows_.clear();
+    if (updateActionStates_) updateActionStates_();
+    refreshDirtyLiveUpdatesIfNeeded();
 }
 
 void MainWindow::openFile(const QModelIndex &index) {
@@ -3622,7 +4055,7 @@ void MainWindow::openSelectedFiles() {
         return;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
+    const QModelIndexList selectedRows = actionRows();
 
     if (selectedRows.isEmpty()) {
         return;
@@ -3639,6 +4072,10 @@ void MainWindow::openSelectedFiles() {
         return;
     }
 
+    recordSearchHistory();
+
+    std::vector<FileOperationRequest> captured;
+    for(const auto& row:selectedRows)if(auto request=FileOperations::capture(*model_,row.row()))captured.push_back(*request);
     if (mountedCount > OpenManyFilesConfirmationThreshold) {
         const QMessageBox::StandardButton result = QMessageBox::question(
             this,
@@ -3656,20 +4093,15 @@ void MainWindow::openSelectedFiles() {
         }
     }
 
+    // Opening is not destructive, so the path only has to exist on a mounted device:
+    // editors that save atomically replace the inode, and that file is still the one
+    // the user wants. Rename/trash/delete keep the inode check in FileOperations.
     QList<QUrl> urls;
-
-    for (const QModelIndex& index : selectedRows) {
-        if (!index.isValid()) {
-            continue;
-        }
-
-        const std::optional<QUrl> url = model_->localUrlForRow(index.row());
-
-        if (!url) {
-            continue;
-        }
-
-        urls.append(*url);
+    qsizetype missingCount = 0;
+    for(const auto& request:captured) {
+        struct stat st{};
+        if(::lstat(QFile::encodeName(request.path).constData(),&st)==0) urls.append(QUrl::fromLocalFile(request.path));
+        else ++missingCount;
     }
 
 #ifdef KERYTHING_WITH_KF6
@@ -3707,6 +4139,19 @@ void MainWindow::openSelectedFiles() {
     }
 #endif
 
+    const qsizetype unmountedCount = selectedRows.size() - qsizetype(captured.size());
+    if (missingCount > 0) {
+        QString message = missingCount == 1
+            ? QStringLiteral("1 item no longer exists on disk.")
+            : QStringLiteral("%1 items no longer exist on disk.").arg(missingCount);
+        if (!urls.isEmpty()) message = QStringLiteral("Opened %1. ").arg(urls.size()) + message;
+        if (unmountedCount > 0)
+            message += unmountedCount == 1
+                ? QStringLiteral(" Skipped 1 item from unmounted devices.")
+                : QStringLiteral(" Skipped %1 items from unmounted devices.").arg(unmountedCount);
+        showTemporaryStatus(message, 5000);
+        return;
+    }
     showSkippedUnmountedStatus(
         selectedRows.size(),
         urls.size(),
@@ -3720,15 +4165,20 @@ void MainWindow::openSelectedLocation()
         return;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
+    const QModelIndexList selectedRows = actionRows();
 
     if (selectedRows.isEmpty()) {
         return;
     }
 
-    const std::optional<QUrl> url = model_->localUrlForRow(selectedRows.first().row());
+    QStringList paths;
+    for (const QModelIndex& index : selectedRows) {
+        if (const std::optional<QUrl> url = model_->localUrlForRow(index.row())) {
+            paths << url->toLocalFile();
+        }
+    }
 
-    if (!url) {
+    if (paths.isEmpty()) {
         showUnavailableSelectionStatus(
             selectedRows.size(),
             0,
@@ -3737,21 +4187,10 @@ void MainWindow::openSelectedLocation()
         return;
     }
 
-#ifdef KERYTHING_WITH_KF6
-    if (KIO::highlightInFileManager({*url})) {
-        return;
-    }
-#endif
-
-    const QFileInfo fileInfo(url->toLocalFile());
-    const QString dirPath = fileInfo.absolutePath();
-
-    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath))) {
-        statusBar()->showMessage(
-            QStringLiteral("Could not open location: %1").arg(dirPath),
-            5000
-        );
-    }
+    recordSearchHistory();
+    // org.freedesktop.FileManager1.ShowItems (items selected), falling back to
+    // opening the parent folder when no file manager answers on the session bus.
+    FileOperations::showInFileManager(paths);
 }
 
 void MainWindow::copyFileNames()
@@ -3760,7 +4199,7 @@ void MainWindow::copyFileNames()
         return;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
+    const QModelIndexList selectedRows = actionRows();
 
     if (selectedRows.isEmpty()) {
         return;
@@ -3791,52 +4230,58 @@ void MainWindow::copyPaths()
         return;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
+    const QModelIndexList selectedRows = actionRows();
 
     if (selectedRows.isEmpty()) {
         return;
     }
 
-    QStringList paths;
-    paths.reserve(selectedRows.size());
-
-    for (const QModelIndex& index : selectedRows) {
-        const std::optional<QUrl> url = model_->localUrlForRow(index.row());
-
-        if (url) {
-            paths.append(QDir::cleanPath(url->toLocalFile()));
-            continue;
-        }
-
-        const QString displayPath = model_->data(
-            model_->index(index.row(), SearchResultColumn::Path),
-            Qt::DisplayRole
-        ).toString();
-
-        const QString fileName = model_->data(
-            model_->index(index.row(), SearchResultColumn::Name),
-            Qt::DisplayRole
-        ).toString();
-
-        if (displayPath.isEmpty()) {
-            continue;
-        }
-
-        if (fileName.isEmpty()) {
-            paths.append(displayPath);
-            continue;
-        }
-
-        paths.append(
-            displayPath.endsWith(QLatin1Char('/'))
-                ? displayPath + fileName
-                : displayPath + QStringLiteral("/") + fileName
-        );
-    }
+    const QStringList paths = fullPathsForRows(selectedRows);
 
     if (!paths.isEmpty()) {
         QApplication::clipboard()->setText(paths.join(QLatin1Char('\n')));
     }
+}
+
+QString MainWindow::fullPathForRow(int row) const
+{
+    if (const std::optional<QUrl> url = model_->localUrlForRow(row)) {
+        return QDir::cleanPath(url->toLocalFile());
+    }
+
+    const QString displayPath = model_->data(
+        model_->index(row, SearchResultColumn::Path),
+        Qt::DisplayRole
+    ).toString();
+
+    const QString fileName = model_->data(
+        model_->index(row, SearchResultColumn::Name),
+        Qt::DisplayRole
+    ).toString();
+
+    if (displayPath.isEmpty() || fileName.isEmpty()) {
+        return displayPath;
+    }
+
+    return displayPath.endsWith(QLatin1Char('/'))
+        ? displayPath + fileName
+        : displayPath + QStringLiteral("/") + fileName;
+}
+
+QStringList MainWindow::fullPathsForRows(const QModelIndexList& rows) const
+{
+    QStringList paths;
+    paths.reserve(rows.size());
+
+    for (const QModelIndex& index : rows) {
+        const QString path = fullPathForRow(index.row());
+
+        if (!path.isEmpty()) {
+            paths.append(path);
+        }
+    }
+
+    return paths;
 }
 
 void MainWindow::copyParentPaths()
@@ -3845,7 +4290,7 @@ void MainWindow::copyParentPaths()
         return;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
+    const QModelIndexList selectedRows = actionRows();
 
     if (selectedRows.isEmpty()) {
         return;
@@ -3888,7 +4333,7 @@ void MainWindow::copyFiles()
         return;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
+    const QModelIndexList selectedRows = actionRows();
 
     if (selectedRows.isEmpty()) {
         return;
@@ -3925,46 +4370,460 @@ void MainWindow::copyFiles()
     );
 }
 
-void MainWindow::openTerminal()
+void MainWindow::setGridView(bool grid) {
+    const auto current = tableView_->selectionModel()->currentIndex();
+    resultsStack_->setCurrentWidget(grid ? static_cast<QWidget*>(gridView_) : tableView_);
+    if (gridAct_) { QSignalBlocker b(gridAct_); gridAct_->setChecked(grid); }
+    if (auto* button = findChild<QToolButton*>("gridButton")) {
+        QSignalBlocker b(button); button->setChecked(grid);
+    }
+    if (current.isValid()) (grid ? static_cast<QAbstractItemView*>(gridView_) : tableView_)->scrollTo(current);
+    for (auto* action : {zoomInAct_, zoomOutAct_, resetZoomAct_})
+        if (action) action->setEnabled(grid);
+}
+
+void MainWindow::setKind(const QString& macro) {
+    activeKind_ = macro;
+    for (auto* button : kindButtons_) button->setChecked(button->property("kind").toString() == macro);
+    updateSearchOptionChips();
+    updateSearch(searchLine_->text());
+}
+
+void MainWindow::saveBookmark(const QString& name) {
+    if (name.trimmed().isEmpty()) return;
+    auto bookmarks = Preferences().bookmarks();
+    const auto state = newWindowState();
+    BookmarkPreference bookmark{QUuid::createUuid().toString(QUuid::WithoutBraces), name.trimmed(),
+        state.searchText, state.kind, state.sortColumn, int(state.sortOrder), state.grid,
+        state.thumbnailSize, state.activeSearchFilterId, state.activeSearchFilterName, state.activeSearchFilter};
+    bookmark.hasSearchOptions = true;
+    bookmark.matchCase = state.matchCaseEnabled;
+    bookmark.matchPath = state.matchPathEnabled;
+    bookmark.wholeWord = state.matchWholeWordEnabled;
+    bookmark.regex = state.regexEnabled;
+    bookmark.ignoreAccents = state.ignoreAccentsEnabled;
+    bookmark.searchContent = searchContentAct_ && searchContentAct_->isChecked();
+    bookmark.columnState = state.columnState;
+    bookmarks.push_back(std::move(bookmark));
+    Preferences().saveBookmarks(bookmarks);
+    rebuildBookmarksMenu();
+}
+
+void MainWindow::openBookmark(const QString& id) {
+    for (const auto& b : Preferences().bookmarks()) if (b.id == id) {
+        auto state = newWindowState();
+        state.searchText = b.query; state.kind = b.kind;
+        state.sortColumn = b.sortColumn; state.sortOrder = Qt::SortOrder(b.sortOrder);
+        state.grid = b.grid; state.thumbnailSize = b.thumbnailSize;
+        state.activeSearchFilterId = b.filterId; state.activeSearchFilterName = b.filterName;
+        state.activeSearchFilter = b.filterQuery;
+        // Bookmarks saved before these fields existed keep the window's options and columns.
+        if (b.hasSearchOptions) {
+            state.matchCaseEnabled = b.matchCase;
+            state.matchPathEnabled = b.matchPath;
+            state.matchWholeWordEnabled = b.wholeWord && !b.regex;
+            state.regexEnabled = b.regex;
+            state.ignoreAccentsEnabled = b.ignoreAccents;
+            if (searchContentAct_) {
+                const QSignalBlocker blocker(searchContentAct_);
+                searchContentAct_->setChecked(b.searchContent);
+            }
+        }
+        if (!b.columnState.isEmpty()) {
+            state.columnState = b.columnState;
+            state.columnWidths.clear(); // the saved header state carries its own widths
+        }
+        applyNewWindowState(state); return;
+    }
+}
+
+void MainWindow::renameBookmark(const QString& id, const QString& name) {
+    if (name.trimmed().isEmpty()) return;
+    auto bookmarks = Preferences().bookmarks();
+    for (auto& b : bookmarks) if (b.id == id) b.name = name.trimmed();
+    Preferences().saveBookmarks(bookmarks); rebuildBookmarksMenu();
+}
+
+void MainWindow::deleteBookmark(const QString& id) {
+    auto bookmarks = Preferences().bookmarks();
+    std::erase_if(bookmarks, [&](const auto& b) { return b.id == id; });
+    Preferences().saveBookmarks(bookmarks); rebuildBookmarksMenu();
+}
+
+void MainWindow::rebuildBookmarksMenu() {
+    if (!bookmarksMenu_) return;
+    bookmarksMenu_->clear();
+    const auto bookmarks = Preferences().bookmarks();
+    // menuTextFromUserText: a "&" in a name is shown, not taken as a mnemonic.
+    for (const auto& b : bookmarks) {
+        auto* a = bookmarksMenu_->addAction(menuTextFromUserText(b.name)); a->setObjectName("bookmark-" + b.id);
+        connect(a, &QAction::triggered, this, [this, id = b.id] { openBookmark(id); });
+    }
+    bookmarksMenu_->addSeparator();
+    if (addBookmarkAct_) bookmarksMenu_->addAction(addBookmarkAct_);
+    if (organizeBookmarksAct_) bookmarksMenu_->addAction(organizeBookmarksAct_);
+    auto* rename = bookmarksMenu_->addMenu("Rename Bookmark");
+    auto* remove = bookmarksMenu_->addMenu("Delete Bookmark");
+    rename->setEnabled(!bookmarks.empty()); remove->setEnabled(!bookmarks.empty());
+    for (const auto& b : bookmarks) {
+        connect(rename->addAction(menuTextFromUserText(b.name)), &QAction::triggered, this, [this, b] {
+            bool ok = false;
+            auto name = QInputDialog::getText(this, "Rename Bookmark", "Name:", QLineEdit::Normal, b.name, &ok);
+            if (ok) renameBookmark(b.id, name);
+        });
+        connect(remove->addAction(menuTextFromUserText(b.name)), &QAction::triggered, this, [this, id = b.id] { deleteBookmark(id); });
+    }
+}
+
+void MainWindow::deleteSelected(bool permanent) {
+    const auto rows = actionRows();
+    if (rows.isEmpty() || model_->mountedRowCount(rows) != rows.size()) return;
+    std::vector<FileOperationRequest> requests;
+    for (const auto& row : rows) if (auto r = FileOperations::capture(*model_, row.row())) {
+        r->permanent = permanent; requests.push_back(*r);
+    }
+    if (requests.empty()) return;
+    if (permanent) {
+        // Name what will go, and say plainly when whole folders are included.
+        constexpr qsizetype SampleNames = 5;
+        QStringList names;
+        qsizetype folders = 0;
+        for (const auto& r : requests) {
+            if (r.entry.isDirectory) ++folders;
+            if (names.size() < SampleNames) names << (r.entry.isDirectory ? r.entry.name + "/" : r.entry.name);
+        }
+        const auto count = qsizetype(requests.size());
+        QString text = count == 1
+            ? QStringLiteral("Permanently delete \"%1\"?").arg(names.first())
+            : QStringLiteral("Permanently delete %1 items?").arg(count);
+        if (count > 1) {
+            text += "\n\n  " + names.join("\n  ");
+            if (count > names.size()) text += QStringLiteral("\n  …and %1 more").arg(count - names.size());
+        }
+        if (count == 1 && folders == 1) text += QStringLiteral("\n\nThis is a folder: everything inside it will be deleted too.");
+        else if (folders == 1) text += QStringLiteral("\n\n1 of these is a folder: everything inside it will be deleted too.");
+        else if (folders > 1) text += QStringLiteral("\n\n%1 of these are folders: everything inside them will be deleted too.").arg(folders);
+        text += "\n\nThis cannot be undone.";
+        QMessageBox box(QMessageBox::Warning, "Delete Permanently", text, QMessageBox::Yes | QMessageBox::Cancel, this);
+        box.setTextFormat(Qt::PlainText); // filenames are not markup
+        box.setDefaultButton(QMessageBox::Cancel);
+        if (box.exec() != QMessageBox::Yes) return;
+    }
+    controller_->performFileOperations(std::move(requests));
+}
+
+void MainWindow::updateResultStatus()
 {
-    if (!tableView_->selectionModel()) {
+    if (!resultStatusValid_ || !model_ || !tableView_->selectionModel()) {
         return;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
+    const QString found = QStringLiteral("%L1 objects").arg(model_->rowCount());
+    const QString timing = QStringLiteral("found in %1 ms").arg(lastSearchElapsedMs_, 0, 'f', 2);
 
-    if (selectedRows.isEmpty()) {
+    // Straight from the selection ranges: no QModelIndex or row list per selected row.
+    const FileModel::SelectionStats stats = model_->selectionStats(tableView_->selectionModel()->selection());
+    const qsizetype selected = stats.files + stats.folders;
+    if (selected == 0) {
+        statusBar()->showMessage(QStringLiteral("%1 %2").arg(found, timing));
+        return;
+    }
+    QString selection = QStringLiteral("%L1 selected").arg(selected);
+    // Folder sizes aren't indexed, so the size only counts the selected files.
+    if (stats.files > 0) {
+        selection += QStringLiteral(", %1").arg(locale().formattedDataSize(
+            qint64(stats.totalFileBytes), 1, QLocale::DataSizeTraditionalFormat));
+    }
+    statusBar()->showMessage(QStringLiteral("%1 (%2) %3").arg(found, selection, timing));
+}
+
+void MainWindow::copyShellQuotedPaths()
+{
+    const QStringList paths = fullPathsForRows(actionRows());
+
+    if (!paths.isEmpty()) {
+        QApplication::clipboard()->setText(FileOperations::shellQuotePaths(paths));
+    }
+}
+
+void MainWindow::copyAllResultPaths()
+{
+    const int count = model_ ? model_->rowCount() : 0;
+
+    if (count <= 0) {
         return;
     }
 
-    const std::optional<QUrl> url = model_->localUrlForRow(selectedRows.first().row());
-
-    if (!url) {
-        showUnavailableSelectionStatus(
-            selectedRows.size(),
-            0,
-            QStringLiteral("open terminal")
+    if (count > CopyAllPathsConfirmationThreshold) {
+        const auto answer = QMessageBox::question(
+            this,
+            QStringLiteral("Copy %L1 Paths?").arg(count),
+            QStringLiteral(
+                "You are about to copy %L1 paths to the clipboard.\n\n"
+                "This can use a lot of memory. Export Results… writes them to a file instead."
+            ).arg(count),
+            QMessageBox::Cancel | QMessageBox::Yes,
+            QMessageBox::Cancel
         );
+
+        if (answer != QMessageBox::Yes) {
+            return;
+        }
+    }
+
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QStringList paths;
+    paths.reserve(count);
+
+    for (int row = 0; row < count; ++row) {
+        const QString path = fullPathForRow(row);
+
+        if (!path.isEmpty()) {
+            paths.append(path);
+        }
+    }
+
+    QApplication::clipboard()->setText(paths.join(QLatin1Char('\n')));
+    QApplication::restoreOverrideCursor();
+    showTemporaryStatus(QStringLiteral("Copied %L1 paths").arg(paths.size()), 3000);
+}
+
+void MainWindow::exportResults()
+{
+    if (!model_ || model_->rowCount() <= 0) {
+        showTemporaryStatus(QStringLiteral("No results to export"), 3000);
         return;
     }
 
-    const QFileInfo fileInfo(url->toLocalFile());
-    const QString dirPath = fileInfo.isDir()
-        ? fileInfo.absoluteFilePath()
-        : fileInfo.absolutePath();
+    const QString csvFilter = QStringLiteral("CSV (*.csv)");
+    const QString txtFilter = QStringLiteral("Text, one path per line (*.txt)");
+    const QString efuFilter = QStringLiteral("Everything File List (*.efu)");
+    QString selectedFilter = csvFilter;
+    QString fileName = QFileDialog::getSaveFileName(
+        this,
+        QStringLiteral("Export Results"),
+        QDir::home().filePath(QStringLiteral("results.csv")),
+        QStringList{csvFilter, txtFilter, efuFilter}.join(QStringLiteral(";;")),
+        &selectedFilter
+    );
 
-#ifdef KERYTHING_WITH_KF6
-    auto* job = new KTerminalLauncherJob(QString());
-    job->setWorkingDirectory(dirPath);
-    job->setAutoDelete(true);
-    job->setUiDelegate(KIO::createDefaultJobUiDelegate(KJobUiDelegate::AutoHandlingEnabled, this));
-    job->start();
-#else
-    if (!QProcess::startDetached(QStringLiteral("xdg-terminal-exec"), QStringList{}, dirPath)) {
-        statusBar()->showMessage(
-            QStringLiteral("Could not open terminal in: %1").arg(dirPath),
-            5000
-        );
+    if (fileName.isEmpty()) {
+        return;
     }
-#endif
+
+    // A name typed without a known extension takes the chosen filter's.
+    if (!FileOperations::exportFormatForFileName(fileName)) {
+        fileName += selectedFilter == txtFilter ? QStringLiteral(".txt")
+                  : selectedFilter == efuFilter ? QStringLiteral(".efu")
+                  : QStringLiteral(".csv");
+    }
+
+    const auto format = FileOperations::exportFormatForFileName(fileName);
+    if (!format) {
+        QMessageBox::warning(this, QStringLiteral("Export Results"),
+                             QStringLiteral("Choose a .csv, .txt or .efu file name."));
+        return;
+    }
+
+    QString error;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool ok = FileOperations::exportResults(fileName, *format, *model_, &error);
+    QApplication::restoreOverrideCursor();
+
+    if (!ok) {
+        QMessageBox box(QMessageBox::Warning, QStringLiteral("Export Results"),
+                        QStringLiteral("Could not export the results to %1.\n\n%2")
+                            .arg(QDir::toNativeSeparators(fileName),
+                                 error.isEmpty() ? QStringLiteral("Unknown error.") : error),
+                        QMessageBox::Ok, this);
+        box.setTextFormat(Qt::PlainText);
+        box.exec();
+        return;
+    }
+
+    showTemporaryStatus(QStringLiteral("Exported %L1 results to %2")
+                            .arg(model_->rowCount()).arg(QFileInfo(fileName).fileName()), 5000);
+}
+
+void MainWindow::searchInFolder(const QString& folderPath)
+{
+    const QString scope = LaunchArguments::folderScopeQuery(folderPath);
+
+    if (scope.isEmpty() || !searchLine_) {
+        return;
+    }
+
+    searchLine_->setText(scope + QLatin1Char(' '));
+    searchLine_->setFocus();
+    searchLine_->setCursorPosition(int(searchLine_->text().size()));
+}
+
+void MainWindow::addOpenWithMenu(QMenu& menu, const QString& filePath)
+{
+    const QList<FileOperations::OpenWithApp> apps = FileOperations::applicationsForFile(filePath);
+    auto* openWith = menu.addMenu(QIcon::fromTheme(QStringLiteral("document-open")), QStringLiteral("Open With"));
+
+    if (apps.isEmpty()) {
+        openWith->addAction(QStringLiteral("No applications found"))->setEnabled(false);
+        return;
+    }
+
+    for (const FileOperations::OpenWithApp& app : apps) {
+        const QIcon icon = QDir::isAbsolutePath(app.iconName) ? QIcon(app.iconName) : QIcon::fromTheme(app.iconName);
+        auto* action = openWith->addAction(icon, menuTextFromUserText(app.name));
+        if (app.isDefault) {
+            QFont font = action->font();
+            font.setBold(true);
+            action->setFont(font);
+            action->setStatusTip(QStringLiteral("Default application"));
+        }
+        connect(action, &QAction::triggered, this, [this, id = app.id, name = app.name, filePath] {
+            recordSearchHistory();
+            QString error;
+            if (!FileOperations::launchWithApplication(id, {filePath}, &error)) {
+                showTemporaryStatus(error.isEmpty()
+                    ? QStringLiteral("Could not open with %1").arg(name)
+                    : QStringLiteral("Could not open with %1: %2").arg(name, error), 5000);
+            }
+        });
+        if (app.isDefault && apps.size() > 1) openWith->addSeparator();
+    }
+}
+
+void MainWindow::recordSearchHistory()
+{
+    if (!searchLine_) {
+        return;
+    }
+
+    // Ignored (returns false) while history is off or the text is blank.
+    Preferences().addSearchHistoryEntry(searchLine_->text());
+}
+
+void MainWindow::showSearchHistoryMenu()
+{
+    if (!searchLine_) {
+        return;
+    }
+
+    Preferences preferences;
+    const bool enabled = preferences.searchHistoryEnabled();
+    const QStringList history = enabled ? preferences.searchHistory() : QStringList{};
+
+    QMenu menu(this);
+
+    if (!enabled) {
+        menu.addAction(QStringLiteral("Search history is off (enable in Settings)"))->setEnabled(false);
+        connect(menu.addAction(QIcon::fromTheme(QStringLiteral("configure")), QStringLiteral("Open Settings…")),
+                &QAction::triggered, this, [this] {
+                    if (controller_) controller_->showPreferencesDialog(PreferencesDialogPage::UI);
+                });
+    } else if (history.isEmpty()) {
+        menu.addAction(QStringLiteral("No search history yet"))->setEnabled(false);
+    } else {
+        const int maxWidth = std::max(240, searchLine_->width());
+        for (const QString& query : history) {
+            const QString text = searchLine_->fontMetrics().elidedText(query, Qt::ElideMiddle, maxWidth);
+            auto* action = menu.addAction(menuTextFromUserText(text));
+            action->setToolTip(query);
+            connect(action, &QAction::triggered, this, [this, query] {
+                searchLine_->setText(query);
+                searchLine_->setFocus();
+                searchLine_->setCursorPosition(int(query.size()));
+            });
+        }
+        menu.addSeparator();
+        connect(menu.addAction(QIcon::fromTheme(QStringLiteral("edit-clear-history")), QStringLiteral("Clear History")),
+                &QAction::triggered, this, [] { Preferences().clearSearchHistory(); });
+    }
+
+    searchLine_->setFocus();
+    menu.exec(searchLine_->mapToGlobal(QPoint(0, searchLine_->height())));
+    refreshDirtyLiveUpdatesIfNeeded();
+}
+
+void MainWindow::setIndexVisibility(bool includeHidden, bool includeSystem)
+{
+    if (controller_) {
+        // Saves the policy and applies it to every window; indexesChanged then
+        // re-syncs these actions (and every other window's) from Preferences.
+        controller_->setIndexVisibility(includeHidden, includeSystem);
+    }
+
+    showTemporaryStatus(QStringLiteral("Hidden files %1, system files %2")
+                            .arg(includeHidden ? QStringLiteral("shown") : QStringLiteral("hidden"),
+                                 includeSystem ? QStringLiteral("shown") : QStringLiteral("hidden")), 3000);
+}
+
+void MainWindow::syncIndexVisibilityActions()
+{
+    const IndexPolicy policy = Preferences().indexPolicy();
+
+    for (auto [action, checked] : {std::pair{showHiddenAct_, policy.includeHidden},
+                                   std::pair{showSystemAct_, policy.includeSystem}}) {
+        if (action && action->isChecked() != checked) {
+            const QSignalBlocker blocker(action);
+            action->setChecked(checked);
+        }
+    }
+}
+
+void MainWindow::restoreColumnState(const QByteArray& state)
+{
+    auto* header = tableView_->horizontalHeader();
+    const int saved = state.isEmpty() ? 0 : savedHeaderSectionCount(state);
+    bool restored = false;
+    int knownColumns = 0;
+
+    if (saved > 0 && saved < SearchResultColumn::Count) {
+        // Saved before Extension/Type existed.
+        restored = restoreShorterHeaderState(header, state, saved);
+        knownColumns = restored ? saved : 0;
+    } else if (saved != 0) {
+        // Current layout, or one we can't read but Qt may: trust what Qt restores.
+        restored = header->restoreState(state);
+        knownColumns = restored ? int(SearchResultColumn::Count) : 0;
+    }
+
+    // Columns added after the state was saved (Extension, Type) start with their defaults.
+    for (int column = knownColumns; column < SearchResultColumn::Count; ++column) {
+        tableView_->setColumnHidden(column, !SearchResultColumn::isVisibleByDefault(column));
+        if (!restored) continue;
+        tableView_->setColumnWidth(column, defaultColumnWidth(column));
+    }
+}
+
+void MainWindow::applyDefaultColumnWidths()
+{
+    for (int column = 0; column < SearchResultColumn::Count; ++column) {
+        tableView_->setColumnWidth(column, defaultColumnWidth(column));
+    }
+}
+
+void MainWindow::saveColumnState() const
+{
+    Preferences preferences;
+    WindowPreference state = preferences.windowState();
+    state.columns = tableView_->horizontalHeader()->saveState();
+    preferences.saveWindowState(state);
+}
+
+void MainWindow::ensureSortableSortColumn()
+{
+    auto* header = tableView_->horizontalHeader();
+
+    if (!SearchResultColumn::isIndexSortable(header->sortIndicatorSection())) {
+        lastSortSection_ = SearchResultColumn::Name;
+        header->setSortIndicator(SearchResultColumn::Name, Qt::AscendingOrder);
+    }
+
+    previousSortSection_ = header->sortIndicatorSection();
+    previousSortOrder_ = header->sortIndicatorOrder();
+}
+
+void MainWindow::promptAddBookmark()
+{
+    bool ok = false;
+    const auto name = QInputDialog::getText(this, "Add Bookmark", "Name:", QLineEdit::Normal, searchLine_->text(), &ok);
+    if (ok) saveBookmark(name);
 }

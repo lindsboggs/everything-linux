@@ -11,9 +11,13 @@
 #include <QString>
 
 #include "FileRecord.h"
+#include "IndexPolicy.h"
 #include "Protocol.h"
 
 namespace ScannerHelper {
+    inline thread_local IndexPolicy scanPolicy;
+    inline thread_local QString scanMount;
+
 
     using FileRecordChunkCallback = std::function<bool(const std::vector<FileRecord>&)>;
     using FileRecordNamespaceChunkCallback = std::function<bool(const std::vector<FileRecordNamespace>&)>;

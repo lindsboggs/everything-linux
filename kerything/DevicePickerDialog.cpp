@@ -65,8 +65,8 @@ DevicePickerDialog::DevicePickerDialog(
     auto* titleLabel = new QLabel(
         QStringLiteral(
             "<b>Choose devices to index</b><br>"
-            "Kerything will build a fast filename index for the selected devices.<br><br>"
-            "It indexes file and folder names, paths, sizes, and last modified timestamps.<br>"
+            "Everything will build a fast filename index for the selected devices.<br><br>"
+            "It indexes file and folder names, paths, sizes, dates modified and created, and attributes.<br>"
             "It does not read file contents.<br><br>"
             "Choose which devices to index. You can change this later in settings."
         ),

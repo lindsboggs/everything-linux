@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #ifndef KERYTHINGD_EXT4SCANNERENGINE_H
 #define KERYTHINGD_EXT4SCANNERENGINE_H
@@ -23,7 +24,8 @@ namespace Ext4ScannerEngine {
     struct FileStats {
         uint64_t size = 0;
         uint64_t modificationTime = 0;
-        uint8_t flags = 0;            // bit 0 = isDir, bit 1 = isSymlink
+        uint32_t creationTime = 0;
+        uint8_t flags = 0;            // FileRecord_* bits
     };
 
     struct InodeStatsEntry {

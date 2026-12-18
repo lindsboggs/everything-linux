@@ -32,6 +32,12 @@ public:
     void stopAll();
     std::vector<LiveUpdateStatusSnapshot> currentStatusSnapshots() const;
 
+    // Call on every mount-table change, before any debounce: drops each
+    // private subvolid=5 mount whose filesystem has no host mount left, so
+    // the daemon never keeps an unmounted (e.g. ejected) filesystem busy.
+    // Returns true when a watcher was stopped.
+    bool releaseOrphanedInternalBtrfsMounts();
+
 Q_SIGNALS:
     void liveUpdateStatusChanged(QString deviceId, LiveUpdateStatus status, QString reason);
     void deviceNeedsRescan(QString deviceId, QString reason);
@@ -57,6 +63,7 @@ private:
     static QString internalBtrfsTopLevelMountPointForDevice(const BlockDevice& device);
     static QString sanitizedMountDirectoryName(QString value);
     static bool isMountPoint(const QString& path);
+    static bool isRemovableBlockDevice(const QString& devNode);
     static bool setDirectoryOwnerOnlyPermissions(const QString& path);
     static bool ensureInternalBtrfsMountRoot();
     void cleanupStaleInternalBtrfsMounts();

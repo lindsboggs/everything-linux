@@ -7,11 +7,6 @@ project(kerything)
 include(GNUInstallDirs)
 include(CheckIPOSupported)
 
-set(KERYTHING_SYSTEMD_SYSTEM_UNIT_DIR
-        "${CMAKE_INSTALL_LIBDIR}/systemd/system"
-        CACHE PATH "Directory for systemd system units"
-)
-
 check_ipo_supported(RESULT KERYTHING_IPO_SUPPORTED OUTPUT KERYTHING_IPO_ERROR)
 
 if(KERYTHING_IPO_SUPPORTED)
@@ -37,11 +32,15 @@ find_package(Qt6 REQUIRED COMPONENTS
         Core
         Network
         Concurrent
+        DBus
 )
 
 option(KERYTHING_WITH_KF6 "Use KDE Frameworks 6, including KDE KIO for opening files" ON)
 option(KERYTHING_ENABLE_LOGGING "Enable verbose runtime logging" OFF)
 option(KERYTHING_ENABLE_MEMORY_STATS "Enable the GUI memory statistics dialog" OFF)
+# Shown by `everything --version` and Help > About ("<this> (based on Kerything 2.9.0)").
+# PKGBUILD passes its own pkgver-pkgrel.
+set(EVERYTHING_PACKAGE_VERSION "0.5.0-8" CACHE STRING "Everything for Linux package version (pkgver-pkgrel)")
 
 if(KERYTHING_WITH_KF6)
     # Find KDE Frameworks components
@@ -72,13 +71,16 @@ pkg_check_modules(UDEV REQUIRED libudev)
 # libmount (util-linux) for monitoring mount table changes
 pkg_check_modules(MOUNT REQUIRED mount)
 
-# libsystemd for socket activation
-pkg_check_modules(SYSTEMD REQUIRED libsystemd)
+
+# gio-unix-2.0 provides GDesktopAppInfo for Open With.
+pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
 
 # RE2 for fast, predictable user-supplied regular expressions in the GUI search path
 pkg_check_modules(RE2 REQUIRED re2)
 
 add_executable(kerything
+        kerything/SystemTheme.cpp
+        kerything/SystemTheme.h
         kerything/main.cpp
         kerything/AppController.cpp
         kerything/AppController.h
@@ -103,14 +105,21 @@ add_executable(kerything
         kerything/IndexPersistenceManager.h
         kerything/MainWindow.cpp
         kerything/MainWindow.h
+        kerything/OrganizeBookmarksDialog.cpp
+        kerything/OrganizeBookmarksDialog.h
+        kerything/OverflowRescanBackoff.h
         kerything/Preferences.cpp
         kerything/Preferences.h
         kerything/PreferencesDialog.cpp
         kerything/PreferencesDialog.h
         kerything/PreferencesDialogPage.h
         kerything/PreviewMetadata.h
-        kerything/PreviewPane.cpp
-        kerything/PreviewPane.h
+        kerything/ResultsGrid.cpp
+        kerything/ResultsGrid.h
+        kerything/ThumbnailCache.cpp
+        kerything/ThumbnailCache.h
+        kerything/FileOperations.cpp
+        kerything/FileOperations.h
         kerything/SearchResultColumns.h
         kerything/SearchFilterUtils.cpp
         kerything/SearchFilterUtils.h
@@ -180,7 +189,8 @@ if(KERYTHING_ENABLE_MEMORY_STATS)
     target_compile_definitions(kerything PRIVATE KERYTHING_ENABLE_MEMORY_STATS)
 endif()
 
-target_compile_definitions(kerything PRIVATE QT_NO_KEYWORDS)
+target_compile_definitions(kerything PRIVATE QT_NO_KEYWORDS
+        EVERYTHING_PACKAGE_VERSION="${EVERYTHING_PACKAGE_VERSION}")
 
 target_compile_definitions(kerythingd PRIVATE QT_NO_KEYWORDS)
 
@@ -195,12 +205,32 @@ target_compile_options(kerythingd
         $<$<CONFIG:Release>:-O2>
 )
 
+# The daemon runs as root and parses raw on-disk metadata, so it gets the
+# distro hardening set itself instead of relying on makepkg buildflags (the
+# PKGBUILD keeps !buildflags for the GUI). _FORTIFY_SOURCE only works with
+# optimization, so it is limited to optimized configurations; -U first avoids
+# a redefinition clash with any value already present in CXXFLAGS.
+set(KERYTHINGD_OPTIMIZED_CONFIG "$<CONFIG:Release,RelWithDebInfo,MinSizeRel>")
+target_compile_options(kerythingd
+        PRIVATE
+        -fstack-protector-strong
+        -fstack-clash-protection
+        $<${KERYTHINGD_OPTIMIZED_CONFIG}:-U_FORTIFY_SOURCE>
+        $<${KERYTHINGD_OPTIMIZED_CONFIG}:-D_FORTIFY_SOURCE=3>
+)
+target_compile_definitions(kerythingd PRIVATE _GLIBCXX_ASSERTIONS)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$")
+    target_compile_options(kerythingd PRIVATE -fcf-protection)
+endif()
+target_link_options(kerythingd PRIVATE "LINKER:-z,relro" "LINKER:-z,now")
+
 target_link_libraries(kerything
         PRIVATE
         TBB::tbb # Parallelism
         Qt6::Widgets
         Qt6::Network
         Qt6::Concurrent
+        Qt6::DBus # org.freedesktop.FileManager1 (Show in File Manager)
         ${RE2_LIBRARIES}
 )
 
@@ -223,7 +253,6 @@ target_link_libraries(kerythingd
         ${EXT2FS_LIBRARIES} # Lib for parsing EXT4 inodes
         ${UDEV_LIBRARIES}
         ${MOUNT_LIBRARIES}
-        ${SYSTEMD_LIBRARIES}
 )
 
 target_include_directories(kerything
@@ -238,7 +267,6 @@ target_include_directories(kerythingd
         ${EXT2FS_INCLUDE_DIRS}
         ${UDEV_INCLUDE_DIRS}
         ${MOUNT_INCLUDE_DIRS}
-        ${SYSTEMD_INCLUDE_DIRS}
 )
 
 target_compile_options(kerythingd
@@ -247,7 +275,6 @@ target_compile_options(kerythingd
         ${BLKID_CFLAGS_OTHER}
         ${UDEV_CFLAGS_OTHER}
         ${MOUNT_CFLAGS_OTHER}
-        ${SYSTEMD_CFLAGS_OTHER}
 )
 
 target_link_options(kerythingd
@@ -256,62 +283,26 @@ target_link_options(kerythingd
         ${BLKID_LDFLAGS_OTHER}
         ${UDEV_LDFLAGS_OTHER}
         ${MOUNT_LDFLAGS_OTHER}
-        ${SYSTEMD_LDFLAGS_OTHER}
 )
 
-# Install the binaries
-install(TARGETS kerything kerythingd
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
-
-configure_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/kerythingd.service.in"
-        "${CMAKE_CURRENT_BINARY_DIR}/kerythingd.service"
-        @ONLY
-)
-
-configure_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/kerythingd.socket.in"
-        "${CMAKE_CURRENT_BINARY_DIR}/kerythingd.socket"
-        @ONLY
-)
-
-install(FILES
-        "${CMAKE_CURRENT_BINARY_DIR}/kerythingd.service"
-        "${CMAKE_CURRENT_BINARY_DIR}/kerythingd.socket"
-        DESTINATION "${KERYTHING_SYSTEMD_SYSTEM_UNIT_DIR}"
-)
-
-# Install the icons into the freedesktop hicolor icon theme.
-install(FILES kerything/icons/256-apps-kerything.png
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps
-        RENAME kerything.png
-)
-
-install(FILES kerything/icons/48-apps-kerything.png
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps
-        RENAME kerything.png
-)
-
-install(FILES kerything/icons/32-apps-kerything.png
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/32x32/apps
-        RENAME kerything.png
-)
-
-install(FILES kerything/icons/16-apps-kerything.png
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/16x16/apps
-        RENAME kerything.png
-)
-
-# Install the .desktop file
-install(FILES net.reikooters.kerything.desktop
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications
-)
-
-# Install the license file
-install(FILES LICENSE
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/kerything
-)
+# Installed app: no service, socket unit, sysusers, or boot activation.
+set_target_properties(kerything PROPERTIES OUTPUT_NAME everything)
+set_target_properties(kerythingd PROPERTIES OUTPUT_NAME everything-daemon)
+install(TARGETS kerything RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS kerythingd RUNTIME DESTINATION ${CMAKE_INSTALL_LIBDIR}/everything)
+install(DIRECTORY DESTINATION ${CMAKE_INSTALL_LIBDIR}/everything/runtime)
+install(FILES packaging/io.github.lindsboggs.everything-linux.policy
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/polkit-1/actions)
+install(FILES packaging/50-everything.rules
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/polkit-1/rules.d)
+install(FILES packaging/everything.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+foreach(size 16 32 48 256)
+    install(FILES kerything/icons/${size}-apps-kerything.png
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps
+        RENAME everything.png)
+endforeach()
+install(FILES LICENSE LICENSES/Flea-MIT.txt
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/everything-linux)
 
 # Add an uninstall target
 if(NOT TARGET uninstall)
@@ -322,4 +313,13 @@ if(NOT TARGET uninstall)
 
     add_custom_target(uninstall
             COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_BINARY_DIR}/cmake_uninstall.cmake")
+endif()
+
+target_link_libraries(kerything PRIVATE PkgConfig::GIO)
+
+# Unit tests (CTest + QtTest). Disable with -DBUILD_TESTING=OFF.
+option(BUILD_TESTING "Build the unit tests" ON)
+if(BUILD_TESTING)
+    enable_testing()
+    add_subdirectory(tests)
 endif()

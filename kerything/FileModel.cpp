@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #include <execution>
 #include <algorithm>
 #include <iterator>
 #include <string>
+#include <unordered_map>
 #include <QBuffer>
 #include <QColor>
 #include <QDir>
@@ -13,6 +15,7 @@
 #include <QMimeData>
 #include <QMimeDatabase>
 #include <QMimeType>
+#include <QSet>
 #include <QUrl>
 #include "FileModel.h"
 
@@ -22,15 +25,21 @@
 
 #include "IndexController.h"
 #include "FilesystemConstants.h"
+#include "LiveUpdateEvent.h"
 
 namespace {
+    // Lossless for non-UTF-8 names (matches live-update and file-operation names).
+    QString recordNameString(std::string_view name) {
+        return liveUpdateNameFromBytes(name.data(), qsizetype(name.size()));
+    }
+
     constexpr uint8_t NoMountPoint = IndexController::RecordHandle::NoMountPoint;
 
     bool hasMountedPath(
         const IndexController::DeviceIndex& deviceIndex,
         const IndexController::RecordHandle& handle
     ) {
-        return handle.mountPointIdx != NoMountPoint &&
+        return deviceIndex.mounted && handle.mountPointIdx != NoMountPoint &&
                handle.mountPointIdx < static_cast<uint8_t>(deviceIndex.mountPoints.size());
     }
 
@@ -118,7 +127,7 @@ namespace {
             return {};
         }
 
-        if (record.nameOffset + record.nameLen > deviceIndex.stringPool.size()) {
+        if (record.nameOffset + record.nameLen > deviceIndex.namePoolSize()) {
             return {};
         }
 
@@ -131,7 +140,7 @@ namespace {
         }
 
         const QString fileName = QString::fromUtf8(
-            &deviceIndex.stringPool[record.nameOffset],
+            deviceIndex.nameData(record.nameOffset),
             record.nameLen
         );
 
@@ -551,6 +560,7 @@ void FileModel::trimSearchResultsOverCapacity()
 void FileModel::setSearchResults(std::vector<IndexController::RecordHandle> newResults)
 {
     beginResetModel();
+    resultSet_.reset();
     searchResults_ = std::move(newResults);
     trimSearchResultsOverCapacity();
     endResetModel();
@@ -571,14 +581,175 @@ void FileModel::setSortedSearchResults(
     }
 
     beginResetModel();
+    resultSet_.reset();
     searchResults_ = std::move(newResults);
     trimSearchResultsOverCapacity();
     endResetModel();
 }
 
+void FileModel::setSearchResultSet(IndexController::SearchResultPtr results, bool metadataOnly)
+{
+    if(resultSet_&&results&&resultSet_->sameRows(*results)) {
+        resultSet_=std::move(results);
+        if(rowCount())Q_EMIT dataChanged(index(0,0),index(rowCount()-1,columnCount()-1));
+        if(!metadataOnly)Q_EMIT resultsPublished();return;
+    }
+    beginResetModel();
+    resultSet_ = std::move(results);
+    std::vector<IndexController::RecordHandle>{}.swap(searchResults_);
+    sortScratch_.clearAndRelease();
+    endResetModel();
+    if(!metadataOnly)Q_EMIT resultsPublished();
+}
+
+std::optional<FileModel::RecordIdentity> FileModel::recordIdentityForRow(int row) const {
+    const auto h=recordHandleForRow(row);if(!h)return {};
+    return withResultDevice(*h,[&](const IndexController::DeviceIndex* d)->std::optional<RecordIdentity>{
+        if(!d||h->recordIdx>=d->fileRecords.size())return {};
+        const auto r=d->fileRecords[h->recordIdx];const auto ns=d->namespaceForRecord(h->recordIdx);
+        return RecordIdentity{*h,d->deviceId,recordNameString(d->recordName(h->recordIdx)),
+            h->mountPointIdx<d->mountPoints.size()?d->mountPoints[h->mountPointIdx]:QString(),
+            r.fsIndex,ns.fsNamespace,r.parentFsIndex,ns.parentFsNamespace};
+    });
+}
+int FileModel::rowForIdentity(const RecordIdentity& identity) const {
+    const auto fast=rowForRecordHandle(identity.handle);
+    if(fast>=0)if(auto current=recordIdentityForRow(fast);current&&current->inode==identity.inode&&current->fsNamespace==identity.fsNamespace)return fast;
+    if(withResultDevice(identity.handle,[](const IndexController::DeviceIndex* d){return d!=nullptr;}))return -1;
+    // Only a full rescan changes coordinates/generation. Resolve the handful of
+    // selected/anchor identities in that new immutable result, never a stale row.
+    for(int row=0;row<rowCount();++row) {
+        const auto h=recordHandleForRow(row);if(!h||h->indexId!=identity.handle.indexId)continue;
+        bool same=withResultDevice(*h,[&](const IndexController::DeviceIndex* d){
+            if(!d||d->deviceId!=identity.deviceId||d->fileRecords.fsIndexAt(h->recordIdx)!=identity.inode)return false;
+            const auto ns=d->namespaceForRecord(h->recordIdx);const auto r=d->fileRecords[h->recordIdx];
+            return ns.fsNamespace==identity.fsNamespace&&r.parentFsIndex==identity.parentInode&&ns.parentFsNamespace==identity.parentFsNamespace&&
+                recordNameString(d->recordName(h->recordIdx))==identity.name&&
+                (h->mountPointIdx<d->mountPoints.size()?d->mountPoints[h->mountPointIdx]:QString())==identity.mount;
+        });if(same)return row;
+    }
+    return -1;
+}
+std::optional<FileModel::RecordIdentity> FileModel::handleIdentityForRow(int row) const {
+    const auto h=recordHandleForRow(row);if(!h)return {};
+    return withResultDevice(*h,[&](const IndexController::DeviceIndex* d)->std::optional<RecordIdentity>{
+        if(!d||h->recordIdx>=d->fileRecords.size())return {};
+        RecordIdentity identity;
+        identity.handle=*h;
+        identity.inode=d->fileRecords.fsIndexAt(h->recordIdx);
+        identity.fsNamespace=d->namespaceForRecord(h->recordIdx).fsNamespace;
+        identity.handleOnly=true;
+        return identity;
+    });
+}
+std::vector<int> FileModel::rowsForIdentities(const std::vector<RecordIdentity>& identities) const {
+    if (identities.size() <= LargeSelectionRows) return rowsForIdentitiesBySearch(identities);
+    // One pass over the rows with a handle hash, instead of an ordered binary
+    // search per identity (string/path comparisons on a name or path sort).
+    struct Key {
+        quint64 recordAndGeneration, indexAndMount;
+        bool operator==(const Key&) const = default;
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const noexcept {
+            return std::size_t(k.recordAndGeneration * 0x9e3779b97f4a7c15ULL) ^ std::size_t(k.indexAndMount);
+        }
+    };
+    const auto keyFor = [](const IndexController::RecordHandle& h) {
+        return Key{quint64(h.recordIdx) | (quint64(h.generation) << 32), quint64(h.indexId) | (quint64(h.mountPointIdx) << 16)};
+    };
+    std::vector<int> rows(identities.size(), -1);
+    std::unordered_multimap<Key, std::size_t, KeyHash> wanted;
+    wanted.reserve(identities.size());
+    for (std::size_t i = 0; i < identities.size(); ++i) wanted.emplace(keyFor(identities[i].handle), i);
+    for (int row = 0, count = rowCount(); row < count && !wanted.empty(); ++row) {
+        const auto handle = resultAt(std::size_t(row));
+        const auto [first, last] = wanted.equal_range(keyFor(handle));
+        if (first == last) continue;
+        // Same check as the rowForIdentity() fast path: the row still holds that inode.
+        const auto current = withResultDevice(handle, [&](const IndexController::DeviceIndex* d) -> std::optional<std::pair<quint64, quint64>> {
+            if (!d || handle.recordIdx >= d->fileRecords.size()) return {};
+            return std::pair(quint64(d->fileRecords.fsIndexAt(handle.recordIdx)), quint64(d->namespaceForRecord(handle.recordIdx).fsNamespace));
+        });
+        for (auto it = first; it != last; ++it)
+            if (current && identities[it->second].inode == current->first && identities[it->second].fsNamespace == current->second)
+                rows[it->second] = row;
+        wanted.erase(first, last);
+    }
+    // Handles gone from this result: full identities may have moved to a new
+    // index generation (rescan), so search for them as rowForIdentity() would.
+    std::vector<std::size_t> rest;
+    std::vector<RecordIdentity> restIdentities;
+    for (std::size_t i = 0; i < identities.size(); ++i)
+        if (rows[i] < 0 && !identities[i].handleOnly) { rest.push_back(i); restIdentities.push_back(identities[i]); }
+    if (!rest.empty()) {
+        const auto found = rowsForIdentitiesBySearch(restIdentities);
+        for (std::size_t i = 0; i < rest.size(); ++i) rows[rest[i]] = found[i];
+    }
+    return rows;
+}
+std::vector<int> FileModel::rowsForIdentitiesBySearch(const std::vector<RecordIdentity>& identities) const {
+    constexpr std::size_t BulkThreshold = 64;
+    std::vector<int> rows(identities.size(), -1);
+    if (identities.size() <= BulkThreshold) {
+        for (std::size_t i = 0; i < identities.size(); ++i) rows[i] = rowForIdentity(identities[i]);
+        return rows;
+    }
+    const auto sameIdentity = [](const RecordIdentity& a, const RecordIdentity& b) {
+        return a.handle.indexId == b.handle.indexId && a.inode == b.inode && a.fsNamespace == b.fsNamespace &&
+            a.parentInode == b.parentInode && a.parentFsNamespace == b.parentFsNamespace &&
+            a.deviceId == b.deviceId && a.name == b.name && a.mount == b.mount;
+    };
+    QMultiHash<quint64, std::size_t> unresolved; // inode -> identity index
+    QSet<uint16_t> indexIds;
+    for (std::size_t i = 0; i < identities.size(); ++i) {
+        const auto& identity = identities[i];
+        const int fast = rowForRecordHandle(identity.handle);
+        if (fast >= 0) {
+            const auto current = recordIdentityForRow(fast);
+            if (current && current->inode == identity.inode && current->fsNamespace == identity.fsNamespace) { rows[i] = fast; continue; }
+        }
+        // Same as rowForIdentity(): while the handle's index generation is still
+        // present, the fast path already checked the only row it could be.
+        if (withResultDevice(identity.handle, [](const IndexController::DeviceIndex* d) { return d != nullptr; })) continue;
+        unresolved.insert(identity.inode, i); indexIds.insert(identity.handle.indexId);
+    }
+    for (int row = 0, count = rowCount(); row < count && !unresolved.isEmpty(); ++row) {
+        const auto handle = recordHandleForRow(row);
+        if (!handle || !indexIds.contains(handle->indexId)) continue;
+        // Cheap inode filter before building names/mount strings for the row.
+        const bool candidate = withResultDevice(*handle, [&](const IndexController::DeviceIndex* d) {
+            return d && handle->recordIdx < d->fileRecords.size() &&
+                unresolved.contains(d->fileRecords.fsIndexAt(handle->recordIdx));
+        });
+        if (!candidate) continue;
+        const auto current = recordIdentityForRow(row);
+        if (!current) continue;
+        for (auto it = unresolved.find(current->inode); it != unresolved.end() && it.key() == current->inode;) {
+            if (sameIdentity(identities[it.value()], *current)) { rows[it.value()] = row; it = unresolved.erase(it); }
+            else ++it;
+        }
+    }
+    return rows;
+}
+bool FileModel::refreshResultMetadata() {
+    if(!controller_||!controller_->indexController()||!resultSet_)return false;
+    auto updated=controller_->indexController()->refreshResultMetadata(resultSet_);
+    if(!updated)return false;setSearchResultSet(std::move(updated),true);return true;
+}
+std::size_t FileModel::resultSize() const
+{
+    return resultSet_ ? resultSet_->size() : searchResults_.size();
+}
+
+IndexController::RecordHandle FileModel::resultAt(std::size_t row) const
+{
+    return resultSet_ ? resultSet_->at(row) : searchResults_[row];
+}
+
 void FileModel::notifyRowsDataChanged(int firstRow, int lastRow)
 {
-    if (searchResults_.empty()) {
+    if (resultSize() == 0) {
         return;
     }
 
@@ -612,181 +783,19 @@ void FileModel::trimSortScratch()
 
 QString FileModel::memoryStatsText() const
 {
-    QString text;
-    QTextStream out(&text);
-
-    const quint64 searchResultsBytes = modelVectorCapacityBytes(searchResults_);
-    const quint64 resultsOrderBytes = modelVectorCapacityBytes(sortScratch_.resultsOrder);
-    const quint64 sortedResultsBytes = modelVectorCapacityBytes(sortScratch_.sortedResults);
-    const quint64 numericKeysBytes = modelVectorCapacityBytes(sortScratch_.numericKeys);
-    const quint64 sortScratchBytes =
-        resultsOrderBytes +
-        sortedResultsBytes +
-        numericKeysBytes;
-    const quint64 modelSubtotalBytes =
-        searchResultsBytes +
-        sortScratchBytes;
-
-    std::size_t maxPossibleResults = 0;
-
-    if (controller_ && controller_->indexController()) {
-        maxPossibleResults = controller_->indexController()->maxSearchResultCount();
-    }
-
-    const std::size_t excessSearchResultCapacity =
-        searchResults_.capacity() > searchResults_.size()
-            ? searchResults_.capacity() - searchResults_.size()
-            : 0;
-
-    const quint64 excessSearchResultCapacityBytes =
-        static_cast<quint64>(excessSearchResultCapacity) *
-        sizeof(IndexController::RecordHandle);
-
-    out << "FileModel:\n";
-    out << "  max possible search result count from index: "
-        << maxPossibleResults
-        << '\n';
-
-    out << "  searchResults size/capacity: "
-        << searchResults_.size()
-        << '/'
-        << searchResults_.capacity()
-        << " => "
-        << formatModelBytes(searchResultsBytes)
-        << '\n';
-
-    out << "    excess searchResults capacity: "
-        << excessSearchResultCapacity
-        << " => "
-        << formatModelBytes(excessSearchResultCapacityBytes)
-        << '\n';
-
-    out << "    searchResults bytes per current row: "
-        << formatModelBytesPerItem(searchResultsBytes, searchResults_.size())
-        << '\n';
-
-    out << "  sortScratch.resultsOrder size/capacity: "
-        << sortScratch_.resultsOrder.size()
-        << '/'
-        << sortScratch_.resultsOrder.capacity()
-        << " => "
-        << formatModelBytes(resultsOrderBytes)
-        << '\n';
-
-    out << "  sortScratch.sortedResults size/capacity: "
-        << sortScratch_.sortedResults.size()
-        << '/'
-        << sortScratch_.sortedResults.capacity()
-        << " => "
-        << formatModelBytes(sortedResultsBytes)
-        << '\n';
-
-    out << "  sortScratch.numericKeys size/capacity: "
-        << sortScratch_.numericKeys.size()
-        << '/'
-        << sortScratch_.numericKeys.capacity()
-        << " => "
-        << formatModelBytes(numericKeysBytes)
-        << '\n';
-
-    out << "  retained sort scratch total: "
-        << formatModelBytes(sortScratchBytes)
-        << '\n';
-
-    out << "  releasable by trimSortScratch(): "
-        << formatModelBytes(sortScratchBytes)
-        << '\n';
-
-    const quint64 searchResultsIf16ByteHandles =
-        static_cast<quint64>(searchResults_.capacity()) * 16;
-    const quint64 sortedResultsIf16ByteHandles =
-        static_cast<quint64>(sortScratch_.sortedResults.capacity()) * 16;
-    const quint64 searchResultsIf12ByteHandles =
-        static_cast<quint64>(searchResults_.capacity()) * 12;
-    const quint64 sortedResultsIf12ByteHandles =
-        static_cast<quint64>(sortScratch_.sortedResults.capacity()) * 12;
-
-    out << "  RecordHandle what-if estimates:\n";
-    out << "    current sizeof(RecordHandle): "
-        << sizeof(IndexController::RecordHandle)
-        << " bytes\n";
-    out << "    searchResults if handles were 16 bytes: "
-        << formatModelBytes(searchResultsIf16ByteHandles)
-        << " (current saving "
-        << formatModelBytes(
-            searchResultsIf16ByteHandles > searchResultsBytes
-                ? searchResultsIf16ByteHandles - searchResultsBytes
-                : 0
-        )
-        << ")\n";
-    out << "    sortScratch.sortedResults if handles were 16 bytes: "
-        << formatModelBytes(sortedResultsIf16ByteHandles)
-        << " (current saving "
-        << formatModelBytes(
-            sortedResultsIf16ByteHandles > sortedResultsBytes
-                ? sortedResultsIf16ByteHandles - sortedResultsBytes
-                : 0
-        )
-        << ")\n";
-    out << "    searchResults if handles were 12 bytes: "
-        << formatModelBytes(searchResultsIf12ByteHandles)
-        << " (current saving "
-        << formatModelBytes(
-            searchResultsIf12ByteHandles > searchResultsBytes
-                ? searchResultsIf12ByteHandles - searchResultsBytes
-                : 0
-        )
-        << ")\n";
-    out << "    sortScratch.sortedResults if handles were 12 bytes: "
-        << formatModelBytes(sortedResultsIf12ByteHandles)
-        << " (current saving "
-        << formatModelBytes(
-            sortedResultsIf12ByteHandles > sortedResultsBytes
-                ? sortedResultsIf12ByteHandles - sortedResultsBytes
-                : 0
-        )
-        << ")\n";
-
-    const quint64 temporaryFullSortGatherBufferBytes =
-        static_cast<quint64>(searchResults_.size()) *
-        sizeof(IndexController::RecordHandle);
-
-    out << "  temporary full-result gather buffer used during sort: up to "
-        << formatModelBytes(temporaryFullSortGatherBufferBytes)
-        << '\n';
-
-    out << "  rough accounted model subtotal: "
-        << formatModelBytes(modelSubtotalBytes)
-        << '\n';
-
-    out << "  rough accounted model bytes per current row: "
-        << formatModelBytesPerItem(modelSubtotalBytes, searchResults_.size())
-        << '\n';
-
-    return text;
+    return QStringLiteral("FileModel:\n  rows: %1\n  shared result snapshot: %2\n  legacy handle capacity bytes: %3\n")
+        .arg(resultSize()).arg(resultSet_ ? QStringLiteral("yes") : QStringLiteral("no"))
+        .arg(searchResults_.capacity() * sizeof(IndexController::RecordHandle));
 }
 
 void FileModel::sort(int column, Qt::SortOrder order) {
-    if (!controller_ || !controller_->indexController() || searchResults_.empty()) {
-        return;
-    }
-
-    beginResetModel();
-
-    searchResults_ = controller_->indexController()->sortSearchResults(
-        std::move(searchResults_),
-        column,
-        order,
-        sortScratch_
-    );
-
-    trimSearchResultsOverCapacity();
-
-    endResetModel();
+    // Sorting selects an index-time order and re-runs the query off-thread.
+    Q_EMIT searchSortRequested(column, order);
 }
 
 int FileModel::rowCount(const QModelIndex &parent) const {
-    return static_cast<int>(searchResults_.size());
+    if (parent.isValid()) return 0;
+    return static_cast<int>(resultSize());
 }
 
 int FileModel::columnCount(const QModelIndex &parent) const {
@@ -798,9 +807,13 @@ QVariant FileModel::headerData(int section, Qt::Orientation orientation, int rol
     if (role != Qt::DisplayRole || orientation != Qt::Horizontal) return {};
     switch (section) {
         case SearchResultColumn::Name: return "Name";
-        case SearchResultColumn::Path: return "Path";
+        case SearchResultColumn::Path: return "Folder";
         case SearchResultColumn::Size: return "Size";
         case SearchResultColumn::DateModified: return "Date Modified";
+        case SearchResultColumn::DateCreated: return "Date Created";
+        case SearchResultColumn::Attributes: return "Attributes";
+        case SearchResultColumn::Extension: return "Extension";
+        case SearchResultColumn::Type: return "Type";
         default: return {};
     }
 }
@@ -810,12 +823,13 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
         return {};
     }
 
-    if (index.row() < 0 || index.row() >= static_cast<int>(searchResults_.size())) {
+    if (index.row() < 0 || index.row() >= static_cast<int>(resultSize())) {
         return {};
     }
 
     const bool supportedRole =
         role == Qt::DisplayRole ||
+        role == Qt::EditRole ||
         role == Qt::ToolTipRole ||
         role == Qt::ForegroundRole ||
         role == Qt::DecorationRole ||
@@ -868,20 +882,21 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
         return searchHighlightUseRegex_;
     }
 
-    if (!controller_ || !controller_->indexController()) {
+    // A published result set carries its own index snapshot.
+    if (!resultSet_ && (!controller_ || !controller_->indexController())) {
         return {};
     }
 
-    const auto handle = searchResults_[index.row()];
+    const auto handle = resultAt(index.row());
 
-    return controller_->indexController()->withDeviceIndexRead(
-        handle.indexId,
+    return withResultDevice(
+        handle,
         [&](const IndexController::DeviceIndex* deviceIndex) -> QVariant {
             if (!deviceIndex) {
                 return {};
             }
 
-            if (static_cast<uint8_t>(deviceIndex->generation) != handle.generation) {
+            if (static_cast<uint32_t>(deviceIndex->generation) != handle.generation) {
                 return {};
             }
 
@@ -895,7 +910,7 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
 
             const FileRecord &rec = deviceIndex->fileRecords[handle.recordIdx];
 
-            if (rec.nameOffset + rec.nameLen > deviceIndex->stringPool.size()) {
+            if (rec.nameOffset + rec.nameLen > deviceIndex->namePoolSize()) {
                 return {};
             }
 
@@ -907,7 +922,7 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
 
             if (role == Qt::ToolTipRole) {
                 const QString fileName = QString::fromUtf8(
-                    &deviceIndex->stringPool[rec.nameOffset],
+                    deviceIndex->nameData(rec.nameOffset),
                     rec.nameLen
                 );
 
@@ -927,7 +942,7 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
                 }
 
                 const QString fileName = QString::fromUtf8(
-                    &deviceIndex->stringPool[rec.nameOffset],
+                    deviceIndex->nameData(rec.nameOffset),
                     rec.nameLen
                 );
 
@@ -950,11 +965,11 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
 
             switch (index.column()) {
                 case SearchResultColumn::Name: // Name: Extracted directly from the string pool
-                    return QString::fromUtf8(&deviceIndex->stringPool[rec.nameOffset], rec.nameLen);
+                    return QString::fromUtf8(deviceIndex->nameData(rec.nameOffset), rec.nameLen);
 
                 case SearchResultColumn::Path: { // Path: Resolved from the directory map and current mount/virtual volume
                     const std::string parentPath = deviceIndex->getFullPath(rec.parentRecordIdx);
-                    return mountedPathForHandle(*deviceIndex, handle, parentPath);
+                    return mountedPathForHandle(*deviceIndex, handle, parentPath) + (mounted ? QString() : QStringLiteral(" [offline]"));
                 }
 
                 case SearchResultColumn::Size: // Size: Formatted according to the user's locale
@@ -962,15 +977,30 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
                         return QStringLiteral("<DIR>");
                     }
 
-                    // Format as bytes/KB/MB etc, with 2 decimal places
-                    //return QLocale().formattedDataSize(rec.size, 2, QLocale::DataSizeTraditionalFormat);
-
-                    // Formats the raw byte count with appropriate thousands separators
-                    return displayLocale().toString(static_cast<qlonglong>(rec.size));
+                    return displayLocale().formattedDataSize(
+                        static_cast<qint64>(rec.size), 2, QLocale::DataSizeTraditionalFormat);
 
                 case SearchResultColumn::DateModified: // Date: Formatted from unix seconds to local time
                     return QString::fromStdString(GuiUtils::uint64ToFormattedTime(rec.modificationTime));
 
+                case SearchResultColumn::DateCreated:
+                    return rec.creationTime ? QString::fromStdString(GuiUtils::uint64ToFormattedTime(rec.creationTime)) : QVariant{};
+                case SearchResultColumn::Attributes: {
+                    QString attributes;
+                    if (rec.flags & FileRecord_IsHidden) attributes += QLatin1Char('H');
+                    if (rec.flags & FileRecord_IsSystem) attributes += QLatin1Char('S');
+                    if (rec.flags & FileRecord_IsReadOnly) attributes += QLatin1Char('R');
+                    return attributes;
+                }
+                case SearchResultColumn::Extension:
+                    return extensionForName(
+                        QString::fromUtf8(deviceIndex->nameData(rec.nameOffset), rec.nameLen),
+                        (rec.flags & FileRecord_IsDir) != 0);
+                case SearchResultColumn::Type:
+                    // Evaluated only for rows the view asks about; extension glob only.
+                    return typeForName(
+                        QString::fromUtf8(deviceIndex->nameData(rec.nameOffset), rec.nameLen),
+                        (rec.flags & FileRecord_IsDir) != 0);
                 default:
                     return {};
             }
@@ -979,24 +1009,25 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
 }
 
 std::optional<QUrl> FileModel::localUrlForRow(const int row) const {
-    if (row < 0 || row >= static_cast<int>(searchResults_.size())) {
+    if (row < 0 || row >= static_cast<int>(resultSize())) {
         return std::nullopt;
     }
 
-    if (!controller_ || !controller_->indexController()) {
+    // A published result set carries its own device indexes (withResultDevice).
+    if (!resultSet_ && (!controller_ || !controller_->indexController())) {
         return std::nullopt;
     }
 
-    const auto handle = searchResults_[row];
+    const auto handle = resultAt(row);
 
-    return controller_->indexController()->withDeviceIndexRead(
-        handle.indexId,
+    return withResultDevice(
+        handle,
         [&](const IndexController::DeviceIndex* deviceIndex) -> std::optional<QUrl> {
             if (!deviceIndex) {
                 return std::nullopt;
             }
 
-            if (static_cast<uint8_t>(deviceIndex->generation) != handle.generation) {
+            if (static_cast<uint32_t>(deviceIndex->generation) != handle.generation) {
                 return std::nullopt;
             }
 
@@ -1031,7 +1062,7 @@ std::optional<QUrl> FileModel::localUrlForRow(const int row) const {
 
 bool FileModel::isMountedRow(const int row) const
 {
-    if (row < 0 || row >= static_cast<int>(searchResults_.size())) {
+    if (row < 0 || row >= static_cast<int>(resultSize())) {
         return false;
     }
 
@@ -1039,16 +1070,16 @@ bool FileModel::isMountedRow(const int row) const
         return false;
     }
 
-    const auto handle = searchResults_[row];
+    const auto handle = resultAt(row);
 
-    return controller_->indexController()->withDeviceIndexRead(
-        handle.indexId,
+    return withResultDevice(
+        handle,
         [&](const IndexController::DeviceIndex* deviceIndex) -> bool {
             if (!deviceIndex) {
                 return false;
             }
 
-            if (static_cast<uint8_t>(deviceIndex->generation) != handle.generation) {
+            if (static_cast<uint32_t>(deviceIndex->generation) != handle.generation) {
                 return false;
             }
 
@@ -1080,7 +1111,7 @@ qsizetype FileModel::mountedRowCount(const QModelIndexList& rows) const
 
 std::optional<PreviewMetadata> FileModel::previewMetadataForRow(const int row) const
 {
-    if (row < 0 || row >= static_cast<int>(searchResults_.size())) {
+    if (row < 0 || row >= static_cast<int>(resultSize())) {
         return std::nullopt;
     }
 
@@ -1088,16 +1119,16 @@ std::optional<PreviewMetadata> FileModel::previewMetadataForRow(const int row) c
         return std::nullopt;
     }
 
-    const auto handle = searchResults_[row];
+    const auto handle = resultAt(row);
 
-    return controller_->indexController()->withDeviceIndexRead(
-        handle.indexId,
+    return withResultDevice(
+        handle,
         [&](const IndexController::DeviceIndex* deviceIndex) -> std::optional<PreviewMetadata> {
             if (!deviceIndex) {
                 return std::nullopt;
             }
 
-            if (static_cast<uint8_t>(deviceIndex->generation) != handle.generation) {
+            if (static_cast<uint32_t>(deviceIndex->generation) != handle.generation) {
                 return std::nullopt;
             }
 
@@ -1111,12 +1142,12 @@ std::optional<PreviewMetadata> FileModel::previewMetadataForRow(const int row) c
 
             const FileRecord& rec = deviceIndex->fileRecords[handle.recordIdx];
 
-            if (rec.nameOffset + rec.nameLen > deviceIndex->stringPool.size()) {
+            if (rec.nameOffset + rec.nameLen > deviceIndex->namePoolSize()) {
                 return std::nullopt;
             }
 
             const QString fileName = QString::fromUtf8(
-                &deviceIndex->stringPool[rec.nameOffset],
+                deviceIndex->nameData(rec.nameOffset),
                 rec.nameLen
             );
 
@@ -1143,39 +1174,252 @@ std::optional<PreviewMetadata> FileModel::previewMetadataForRow(const int row) c
     );
 }
 
-std::optional<IndexController::RecordHandle> FileModel::recordHandleForRow(const int row) const
+std::optional<FileModel::RowInfo> FileModel::rowInfo(const int row) const
 {
-    if (row < 0 || row >= static_cast<int>(searchResults_.size())) {
+    if (row < 0 || row >= static_cast<int>(resultSize())) {
         return std::nullopt;
     }
 
-    return searchResults_[row];
+    if (!resultSet_ && (!controller_ || !controller_->indexController())) {
+        return std::nullopt;
+    }
+
+    const auto handle = resultAt(row);
+
+    return withResultDevice(
+        handle,
+        [&](const IndexController::DeviceIndex* deviceIndex) -> std::optional<RowInfo> {
+            if (!deviceIndex ||
+                static_cast<uint32_t>(deviceIndex->generation) != handle.generation ||
+                !deviceIndex->isReady ||
+                handle.recordIdx >= deviceIndex->fileRecords.size()) {
+                return std::nullopt;
+            }
+
+            const FileRecord& rec = deviceIndex->fileRecords[handle.recordIdx];
+
+            if (rec.nameOffset + rec.nameLen > deviceIndex->namePoolSize()) {
+                return std::nullopt;
+            }
+
+            RowInfo info;
+            info.name = QString::fromUtf8(deviceIndex->nameData(rec.nameOffset), rec.nameLen);
+            info.mounted = hasMountedPath(*deviceIndex, handle);
+            info.folder = mountedPathForHandle(
+                *deviceIndex, handle, deviceIndex->getFullPath(rec.parentRecordIdx));
+
+            if (info.mounted) {
+                info.fullPath = mountedFullPathForHandle(*deviceIndex, handle, rec);
+            }
+
+            if (info.fullPath.isEmpty()) {
+                info.fullPath = mountedPathForHandle(
+                    *deviceIndex, handle, deviceIndex->getFullPath(handle.recordIdx));
+            }
+
+            info.size = rec.size;
+            info.modificationTime = rec.modificationTime;
+            info.creationTime = rec.creationTime;
+            info.isDirectory = (rec.flags & FileRecord_IsDir) != 0;
+            info.isSymlink = (rec.flags & FileRecord_IsSymlink) != 0;
+            info.isHidden = (rec.flags & FileRecord_IsHidden) != 0;
+            info.isSystem = (rec.flags & FileRecord_IsSystem) != 0;
+            info.isReadOnly = (rec.flags & FileRecord_IsReadOnly) != 0;
+            return info;
+        }
+    );
+}
+
+FileModel::SelectionStats FileModel::selectionStats(const QModelIndexList& indexes) const
+{
+    std::vector<int> rows;
+    rows.reserve(static_cast<std::size_t>(indexes.size()));
+
+    for (const QModelIndex& index : indexes) {
+        if (index.isValid()) {
+            rows.push_back(index.row());
+        }
+    }
+
+    return selectionStats(rows);
+}
+
+FileModel::SelectionStats FileModel::selectionStats(const std::vector<int>& rows) const
+{
+    std::vector<int> unique = rows;
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+
+    SelectionStats stats;
+    for (const int row : unique) {
+        accumulateSelectionStats(stats, row);
+    }
+    return stats;
+}
+
+FileModel::SelectionStats FileModel::selectionStats(const QItemSelection& selection) const
+{
+    // Work on row spans, not rows: sorting/merging costs O(ranges log ranges), so
+    // selecting millions of rows (Ctrl+A) never copies or sorts a row list. Ranges
+    // can overlap (several column ranges of one row, toggled selections); merging
+    // the spans counts each row once.
+    const int count = static_cast<int>(resultSize());
+    std::vector<std::pair<int, int>> spans;
+    spans.reserve(static_cast<std::size_t>(selection.size()));
+    for (const QItemSelectionRange& range : selection) {
+        if (!range.isValid() || range.model() != this || range.parent().isValid()) {
+            continue;
+        }
+        const int top = std::max(0, range.top());
+        const int bottom = std::min(count - 1, range.bottom());
+        if (top <= bottom) {
+            spans.emplace_back(top, bottom);
+        }
+    }
+    std::sort(spans.begin(), spans.end());
+
+    SelectionStats stats;
+    int next = 0; // first row not yet counted
+    for (const auto& [top, bottom] : spans) {
+        for (int row = std::max(top, next); row <= bottom; ++row) {
+            accumulateSelectionStats(stats, row);
+        }
+        next = std::max(next, bottom + 1);
+    }
+    return stats;
+}
+
+void FileModel::accumulateSelectionStats(SelectionStats& stats, const int row) const
+{
+    if (row < 0 || row >= static_cast<int>(resultSize())) {
+        return;
+    }
+
+    const auto handle = resultAt(static_cast<std::size_t>(row));
+    withResultDevice(handle, [&](const IndexController::DeviceIndex* deviceIndex) {
+        if (!deviceIndex ||
+            static_cast<uint32_t>(deviceIndex->generation) != handle.generation ||
+            handle.recordIdx >= deviceIndex->fileRecords.size()) {
+            return 0;
+        }
+
+        const FileRecord& rec = deviceIndex->fileRecords[handle.recordIdx];
+
+        if ((rec.flags & FileRecord_IsDir) != 0) {
+            ++stats.folders;
+        } else {
+            ++stats.files;
+            stats.totalFileBytes += rec.size;
+        }
+
+        return 0;
+    });
+}
+
+QString FileModel::extensionForName(QStringView name, bool isDirectory)
+{
+    if (isDirectory) {
+        return {};
+    }
+
+    const qsizetype dot = name.lastIndexOf(u'.');
+
+    // dot == 0 is a dotfile (".bashrc"), not an extension.
+    if (dot <= 0 || dot == name.size() - 1) {
+        return {};
+    }
+
+    return name.mid(dot + 1).toString().toLower();
+}
+
+QString FileModel::typeForName(QStringView name, bool isDirectory) const
+{
+    if (isDirectory) {
+        return QStringLiteral("Folder");
+    }
+
+    const QString extension = extensionForName(name, false);
+
+    if (extension.isEmpty()) {
+        return QStringLiteral("File");
+    }
+
+    // Multi-part globs ("*.tar.gz") need the part before the extension too, but
+    // only a short alphabetic one: "IMG.0001.jpg" must not create a key per file.
+    QString key = extension;
+    const qsizetype dot = name.lastIndexOf(u'.');
+    const qsizetype previousDot = dot > 0 ? name.lastIndexOf(u'.', dot - 1) : -1;
+
+    if (previousDot > 0) {
+        const QStringView middle = name.mid(previousDot + 1, dot - previousDot - 1);
+        const bool shortWord = !middle.isEmpty() && middle.size() <= 4 &&
+            std::all_of(middle.begin(), middle.end(), [](QChar c) { return c.isLetter(); });
+
+        if (shortWord) {
+            key = middle.toString().toLower() + u'.' + extension;
+        }
+    }
+
+    if (const auto it = typeTextCache_.constFind(key); it != typeTextCache_.cend()) {
+        return it.value();
+    }
+
+    // Bound the cache against pathological result sets of unique extensions.
+    static constexpr qsizetype MaxCachedTypes = 4096;
+
+    if (typeTextCache_.size() >= MaxCachedTypes) {
+        typeTextCache_.clear();
+    }
+
+    const QMimeDatabase mimeDatabase;
+    const QMimeType mimeType = mimeDatabase.mimeTypeForFile(
+        QStringLiteral("x.") + key,
+        QMimeDatabase::MatchExtension
+    );
+
+    QString text;
+
+    if (!mimeType.isValid() || mimeType.isDefault()) {
+        text = extension.toUpper() + QStringLiteral(" File");
+    } else {
+        text = mimeType.comment();
+
+        if (text.isEmpty()) {
+            text = mimeType.name();
+        }
+    }
+
+    typeTextCache_.insert(key, text);
+    return text;
+}
+
+std::optional<IndexController::RecordHandle> FileModel::recordHandleForRow(const int row) const
+{
+    if (row < 0 || row >= static_cast<int>(resultSize())) {
+        return std::nullopt;
+    }
+
+    return resultAt(row);
 }
 
 int FileModel::rowForRecordHandle(const IndexController::RecordHandle& handle) const
 {
-    const auto sameHandle = [&handle](const IndexController::RecordHandle& candidate) {
-        return candidate.indexId == handle.indexId &&
-               candidate.generation == handle.generation &&
-               candidate.recordIdx == handle.recordIdx &&
-               candidate.mountPointIdx == handle.mountPointIdx;
-    };
-
-    const auto it = std::find_if(searchResults_.cbegin(), searchResults_.cend(), sameHandle);
-
-    if (it == searchResults_.cend()) {
-        return -1;
+    if (resultSet_) return resultSet_->rowForHandle(handle);
+    for (std::size_t row = 0; row < searchResults_.size(); ++row) {
+        const auto& candidate = searchResults_[row];
+        if (candidate.indexId == handle.indexId && candidate.generation == handle.generation &&
+            candidate.recordIdx == handle.recordIdx && candidate.mountPointIdx == handle.mountPointIdx)
+            return static_cast<int>(row);
     }
-
-    return static_cast<int>(std::distance(searchResults_.cbegin(), it));
+    return -1;
 }
 
 uint32_t FileModel::getRecordIndex(int row) const {
-    if (row < 0 || row >= static_cast<int>(searchResults_.size())) {
+    if (row < 0 || row >= static_cast<int>(resultSize())) {
         return 0;
     }
 
-    return searchResults_[row].recordIdx;
+    return resultAt(row).recordIdx;
 }
 
 Qt::ItemFlags FileModel::flags(const QModelIndex &index) const {
@@ -1185,7 +1429,7 @@ Qt::ItemFlags FileModel::flags(const QModelIndex &index) const {
         return defaultFlags;
     }
 
-    if (index.row() < 0 || index.row() >= static_cast<int>(searchResults_.size())) {
+    if (index.row() < 0 || index.row() >= static_cast<int>(resultSize())) {
         return defaultFlags;
     }
 
@@ -1193,16 +1437,16 @@ Qt::ItemFlags FileModel::flags(const QModelIndex &index) const {
         return defaultFlags;
     }
 
-    const auto handle = searchResults_[index.row()];
+    const auto handle = resultAt(index.row());
 
-    const bool mounted = controller_->indexController()->withDeviceIndexRead(
-        handle.indexId,
+    const bool mounted = withResultDevice(
+        handle,
         [&](const IndexController::DeviceIndex* deviceIndex) -> bool {
             if (!deviceIndex) {
                 return false;
             }
 
-            if (static_cast<uint8_t>(deviceIndex->generation) != handle.generation) {
+            if (static_cast<uint32_t>(deviceIndex->generation) != handle.generation) {
                 return false;
             }
 
@@ -1224,7 +1468,7 @@ Qt::ItemFlags FileModel::flags(const QModelIndex &index) const {
 
     // Qt::ItemIsDragEnabled is required for QAbstractItemView to initiate a drag.
     // Only mounted results can be dragged because only those have real local paths.
-    return Qt::ItemIsDragEnabled | defaultFlags;
+    return index.column() == SearchResultColumn::Name ? (Qt::ItemIsEditable | defaultFlags) : defaultFlags;
 }
 
 QStringList FileModel::mimeTypes() const {
@@ -1249,21 +1493,21 @@ QMimeData *FileModel::mimeData(const QModelIndexList &indexes) const {
             continue;
         }
 
-        if (index.row() < 0 || index.row() >= static_cast<int>(searchResults_.size())) {
+        if (index.row() < 0 || index.row() >= static_cast<int>(resultSize())) {
             continue;
         }
 
-        const auto handle = searchResults_[index.row()];
+        const auto handle = resultAt(index.row());
 
         const std::optional<QUrl> url =
-            controller_->indexController()->withDeviceIndexRead(
-                handle.indexId,
+            withResultDevice(
+        handle,
                 [&](const IndexController::DeviceIndex* deviceIndex) -> std::optional<QUrl> {
                     if (!deviceIndex) {
                         return std::nullopt;
                     }
 
-                    if (static_cast<uint8_t>(deviceIndex->generation) != handle.generation) {
+                    if (static_cast<uint32_t>(deviceIndex->generation) != handle.generation) {
                         return std::nullopt;
                     }
 
@@ -1308,4 +1552,11 @@ QMimeData *FileModel::mimeData(const QModelIndexList &indexes) const {
     mimeData->setUrls(urls);
 
     return mimeData;
+}
+bool FileModel::setData(const QModelIndex& index, const QVariant& value, int role) {
+    if (role != Qt::EditRole || index.column() != 0 || !isMountedRow(index.row())) return false;
+    const auto name = value.toString();
+    if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains(QChar(0))) return false;
+    Q_EMIT renameRequested(index.row(), name);
+    return true;
 }

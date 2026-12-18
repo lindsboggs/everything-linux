@@ -66,10 +66,102 @@ namespace {
                folded == QStringLiteral("type");
     }
 
+    // Search functions that are complete without a value ("root:", "dupe:").
+    bool isValuelessSearchFunction(const QString& folded)
+    {
+        static const QSet<QString> keywords = {
+            QStringLiteral("root"), QStringLiteral("dupe"), QStringLiteral("namedupe"),
+            QStringLiteral("sizedupe"), QStringLiteral("dmdupe"),
+        };
+        return keywords.contains(folded);
+    }
+
+    // Search functions that need a value after the colon ("attrib:hr").
+    bool isValuedSearchFunction(const QString& folded)
+    {
+        static const QSet<QString> keywords = {
+            QStringLiteral("attrib"), QStringLiteral("attr"), QStringLiteral("attributes"),
+            QStringLiteral("size"), QStringLiteral("len"), QStringLiteral("depth"), QStringLiteral("count"),
+            QStringLiteral("dm"), QStringLiteral("dc"), QStringLiteral("modified"), QStringLiteral("created"),
+            QStringLiteral("datemodified"), QStringLiteral("datecreated"), QStringLiteral("date-modified"),
+            QStringLiteral("date-created"), QStringLiteral("wfn"), QStringLiteral("whole"),
+            QStringLiteral("wholefilename"), QStringLiteral("startwith"), QStringLiteral("endwith"),
+            QStringLiteral("parent"), QStringLiteral("infolder"), QStringLiteral("nosubfolders"),
+            QStringLiteral("content"), QStringLiteral("regex"),
+        };
+        return keywords.contains(folded);
+    }
+
+    // Prefix modifiers apply to the following term: "nocase:audio:".
+    bool isSearchModifier(const QString& folded)
+    {
+        static const QSet<QString> keywords = {
+            QStringLiteral("case"), QStringLiteral("nocase"), QStringLiteral("no-case"),
+            QStringLiteral("path"), QStringLiteral("nopath"), QStringLiteral("no-path"),
+            QStringLiteral("ww"), QStringLiteral("whole-words"), QStringLiteral("diacritics"),
+            QStringLiteral("nodiacritics"), QStringLiteral("no-diacritics"),
+        };
+        return keywords.contains(folded);
+    }
+
+    // Drops leading modifiers ("case:", "nodiacritics:") and the file:/folder:
+    // prefix form, leaving the term they apply to.
+    QString withoutSearchModifiers(QString token)
+    {
+        for (;;) {
+            const qsizetype colon = token.indexOf(QLatin1Char(':'));
+            if (colon <= 0 || colon + 1 >= token.size()) {
+                return token;
+            }
+            const QString prefix = token.left(colon).trimmed().toCaseFolded();
+            if (!isSearchModifier(prefix) && prefix != QStringLiteral("file") &&
+                prefix != QStringLiteral("files") && prefix != QStringLiteral("folder") &&
+                prefix != QStringLiteral("folders")) {
+                return token;
+            }
+            token = token.mid(colon + 1);
+            while (token.startsWith(QLatin1Char('!')) || token.startsWith(QLatin1Char('<'))) {
+                token.remove(0, 1);
+            }
+        }
+    }
+
     bool isKnownFilterKeyword(const QString& keyword, const QSet<QString>& macroKeywords)
     {
         const QString folded = keyword.trimmed().toCaseFolded();
-        return isBuiltInFilterKeyword(folded) || macroKeywords.contains(folded);
+        return isBuiltInFilterKeyword(folded) || isValuelessSearchFunction(folded) ||
+               macroKeywords.contains(folded);
+    }
+
+    // Splits a query into filter terms the way the search parser sees them:
+    // whitespace and '|' separate terms, leading '!' / '<' and trailing '>'
+    // are negation/group syntax, not part of a keyword. So "<audio: | video:>"
+    // and "!audio:" reference the audio/video macros.
+    QStringList filterTermsInQuery(const QString& query)
+    {
+        QStringList terms;
+        const QStringList tokens = query.split(
+            QRegularExpression(QStringLiteral("[\\s|]+")),
+            Qt::SkipEmptyParts
+        );
+
+        for (QString token : tokens) {
+            qsizetype start = 0;
+            while (start < token.size() &&
+                   (token[start] == QLatin1Char('!') || token[start] == QLatin1Char('<'))) {
+                ++start;
+            }
+            qsizetype end = token.size();
+            while (end > start && token[end - 1] == QLatin1Char('>')) {
+                --end;
+            }
+            token = token.mid(start, end - start).trimmed();
+            if (!token.isEmpty()) {
+                terms << token;
+            }
+        }
+
+        return terms;
     }
 
     QStringList filterMacroReferencesInQuery(
@@ -78,13 +170,10 @@ namespace {
     ) {
         QStringList references;
 
-        const QStringList tokens = query.split(
-            QRegularExpression(QStringLiteral("\\s+")),
-            Qt::SkipEmptyParts
-        );
+        const QStringList tokens = filterTermsInQuery(query);
 
         for (const QString& token : tokens) {
-            const QString trimmedToken = token.trimmed();
+            const QString trimmedToken = withoutSearchModifiers(token.trimmed());
 
             if (trimmedToken.size() <= 1 || !trimmedToken.endsWith(QLatin1Char(':'))) {
                 continue;
@@ -302,13 +391,10 @@ std::vector<SearchFilterValidationIssue> validateAndNormalizeSearchFilters(
             queryByMacro.insert(foldedMacro, query);
         }
 
-        const QStringList queryTokens = query.split(
-            QRegularExpression(QStringLiteral("\\s+")),
-            Qt::SkipEmptyParts
-        );
+        const QStringList queryTokens = filterTermsInQuery(query);
 
         for (const QString& token : queryTokens) {
-            const QString trimmedToken = token.trimmed();
+            const QString trimmedToken = withoutSearchModifiers(token.trimmed());
             const QString foldedToken = trimmedToken.toCaseFolded();
 
             if (foldedToken.startsWith(QStringLiteral("ext:")) ||
@@ -373,6 +459,18 @@ std::vector<SearchFilterValidationIssue> validateAndNormalizeSearchFilters(
 
             if (isKnownFilterKeyword(keyword, macroKeywords)) {
                 continue;
+            }
+
+            const QString foldedKeyword = keyword.toCaseFolded();
+            if (isValuedSearchFunction(foldedKeyword) || isSearchModifier(foldedKeyword)) {
+                addIssue(
+                    row,
+                    SearchFilterColumn::Query,
+                    QStringLiteral("\"%1:\" needs a value after the colon, for example %1:%2.")
+                        .arg(keyword,
+                             isSearchModifier(foldedKeyword) ? QStringLiteral("term") : QStringLiteral("value"))
+                );
+                break;
             }
 
             addIssue(

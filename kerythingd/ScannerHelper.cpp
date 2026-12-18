@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <linux/limits.h>
 #include <optional>
 #include <sys/stat.h>
@@ -110,16 +111,16 @@ namespace {
         return std::nullopt;
     }
 
-    bool syncMountedFilesystem(
+    /*
+     * Flush dirty metadata so the raw scan sees recent changes. Failure is not
+     * fatal: the scan still produces a valid (possibly slightly stale) index,
+     * so it is logged rather than reported as a scan Error.
+     */
+    void syncMountedFilesystem(
         const QString& primaryMountPoint,
-        const QStringList& mountPoints,
-        const ErrorCallback& onError)
+        const QStringList& mountPoints)
     {
         const QStringList candidates = orderedMountPoints(primaryMountPoint, mountPoints);
-
-        if (candidates.isEmpty()) {
-            return true;
-        }
 
         for (const QString& mountPoint : candidates) {
             const QByteArray encodedMountPoint = QFile::encodeName(mountPoint);
@@ -140,22 +141,13 @@ namespace {
             }
 
             if (::syncfs(fd) != 0) {
-                const QString errorText = QStringLiteral("syncfs failed for mount point %1: %2")
-                    .arg(mountPoint, QString::fromLocal8Bit(std::strerror(errno)));
-
+                std::cerr << "[ScannerHelper] warning: syncfs failed for mount point "
+                          << mountPoint.toStdString()
+                          << ": "
+                          << std::strerror(errno)
+                          << "; scanning without sync\n";
                 ::close(fd);
-
-#ifdef KERYTHING_ENABLE_LOGGING
-                std::cerr << "[ScannerHelper] "
-                          << errorText.toStdString()
-                          << "\n";
-#endif
-
-                if (onError) {
-                    onError(errorText);
-                }
-
-                return false;
+                return;
             }
 
 #ifdef KERYTHING_ENABLE_LOGGING
@@ -165,22 +157,12 @@ namespace {
 #endif
 
             ::close(fd);
-            return true;
+            return;
         }
 
-        const QString errorText = QStringLiteral("could not open any mount point for syncfs before raw scan");
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cerr << "[ScannerHelper] "
-                  << errorText.toStdString()
-                  << "\n";
-#endif
-
-        if (onError) {
-            onError(errorText);
+        if (!candidates.isEmpty()) {
+            std::cerr << "[ScannerHelper] warning: could not open any mount point for syncfs before raw scan\n";
         }
-
-        return false;
     }
 }
 
@@ -292,7 +274,7 @@ bool scanDevice(const QString& devNode,
 
     if (normalizedFsType == QStringLiteral("ntfs") ||
         normalizedFsType == QStringLiteral("ntfs3")) {
-        syncMountedFilesystem(primaryMountPoint, mountPoints, onError);
+        syncMountedFilesystem(primaryMountPoint, mountPoints);
 
         return NtfsScannerEngine::scanDevice(
             resolvedPath,
@@ -305,7 +287,7 @@ bool scanDevice(const QString& devNode,
     }
 
     if (normalizedFsType == QStringLiteral("ext4")) {
-        syncMountedFilesystem(primaryMountPoint, mountPoints, onError);
+        syncMountedFilesystem(primaryMountPoint, mountPoints);
 
         const std::optional<bool> rotational = isRotationalBlockDevice(resolvedPath);
 

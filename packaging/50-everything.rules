@@ -1,0 +1,9 @@
+// This grants one installed, root-owned metadata reader, not arbitrary pkexec,
+// and only to local, active (foreground seat) sessions in the wheel group.
+polkit.addRule(function(action, subject) {
+    if (action.id == "io.github.lindsboggs.everything-linux.daemon" &&
+        subject.isInGroup("wheel") && subject.local && subject.active &&
+        action.lookup("program") == "/usr/lib/everything/everything-daemon") {
+        return polkit.Result.YES;
+    }
+});

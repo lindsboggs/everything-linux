@@ -202,7 +202,7 @@ namespace BlockDeviceDisplayUtils {
             "<qt>"
             "<div style='white-space: nowrap;'>"
             "Filesystem type: %1<br>"
-            "Kerything indexes mounted Btrfs subvolumes for this filesystem."
+            "Everything indexes mounted Btrfs subvolumes for this filesystem."
             "%2"
             "</div>"
             "</qt>"
@@ -305,16 +305,16 @@ namespace BlockDeviceDisplayUtils {
         }
 
         html += QStringLiteral(
-            "<p>For reliable live updates, Kerything may create a private, read-only helper "
-            "mount of this Btrfs filesystem. This is used only by the Kerything daemon for "
+            "<p>For reliable live updates, Everything may create a private, read-only helper "
+            "mount of this Btrfs filesystem. This is used only by the Everything daemon for "
             "change monitoring and does not change where your files are normally mounted.</p>"
         );
 
         const qsizetype subvolumeCount = btrfsMountedSubvolumeCount(blockDevice);
 
         html += subvolumeCount == 1
-            ? QStringLiteral("Kerything found <b>1 mounted Btrfs subvolume</b>:<br>")
-            : QStringLiteral("Kerything found <b>%1 mounted Btrfs subvolumes</b>:").arg(subvolumeCount);
+            ? QStringLiteral("Everything found <b>1 mounted Btrfs subvolume</b>:<br>")
+            : QStringLiteral("Everything found <b>%1 mounted Btrfs subvolumes</b>:").arg(subvolumeCount);
 
         html += btrfsMountedSubvolumesTableHtml(blockDevice);
 

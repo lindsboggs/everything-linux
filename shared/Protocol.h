@@ -1,11 +1,14 @@
+#include "IndexPolicy.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #ifndef KERYTHING_PROTOCOL_H
 #define KERYTHING_PROTOCOL_H
 
 #include <QtCore/QByteArray>
 #include <QtCore/QDataStream>
+#include <QtCore/QtEndian>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 
@@ -19,7 +22,7 @@
 namespace Protocol {
 
 static constexpr quint32 Magic = 0x4B455259; // 'KERY'
-static constexpr quint16 Version = 3;
+static constexpr quint16 Version = 5;
 static constexpr int HeaderSize = 16;
 static const QString ServerName = "/run/kerythingd/kerythingd.sock";
 
@@ -67,6 +70,7 @@ static constexpr qsizetype ScanFileRecordWireSize =
     sizeof(quint32) + // parentRecordIdx
     sizeof(quint64) + // size
     sizeof(quint64) + // modificationTime
+    sizeof(quint32) + // creationTime
     sizeof(quint32) + // nameOffset
     sizeof(quint16) + // nameLen
     sizeof(quint8);   // flags
@@ -109,33 +113,75 @@ inline QByteArray packMessage(MessageType type, quint32 requestId, const QByteAr
     return out;
 }
 
+// Upper bound for one frame's payload. Scan chunks target 4 MiB; anything far
+// beyond that is a corrupt or hostile header, not a frame to wait for.
+static constexpr quint32 MaxPayloadSize = 256u * 1024u * 1024u;
+
+enum class FrameParseResult {
+    Incomplete, // need more bytes
+    Frame,      // one frame parsed into `frame`, offset advanced past it
+    Malformed   // bad magic/version or oversized payload: the stream is unusable
+};
+
+/*
+ * Parse one frame starting at `offset` without copying or mutating `buffer`.
+ * Callers drain several frames by advancing `offset` and then drop the
+ * consumed prefix once, which keeps a burst of frames linear.
+ */
+inline FrameParseResult parseFrameAt(
+    const QByteArray& buffer,
+    qsizetype& offset,
+    MessageFrame& frame,
+    quint32 maxPayloadSize = MaxPayloadSize)
+{
+    if (offset < 0 || offset > buffer.size()) {
+        return FrameParseResult::Malformed;
+    }
+
+    const qsizetype available = buffer.size() - offset;
+    if (available < HeaderSize) {
+        return FrameParseResult::Incomplete;
+    }
+
+    const uchar* p = reinterpret_cast<const uchar*>(buffer.constData() + offset);
+
+    MessageHeader header;
+    header.magic = qFromBigEndian<quint32>(p);
+    header.version = qFromBigEndian<quint16>(p + 4);
+    header.type = qFromBigEndian<quint16>(p + 6);
+    header.requestId = qFromBigEndian<quint32>(p + 8);
+    header.payloadSize = qFromBigEndian<quint32>(p + 12);
+
+    if (header.magic != Magic ||
+        header.version != Version ||
+        header.payloadSize > maxPayloadSize) {
+        return FrameParseResult::Malformed;
+    }
+
+    const quint64 totalSize = static_cast<quint64>(HeaderSize) + header.payloadSize;
+    if (static_cast<quint64>(available) < totalSize) {
+        return FrameParseResult::Incomplete;
+    }
+
+    frame.header = header;
+    frame.payload = QByteArray(
+        buffer.constData() + offset + HeaderSize,
+        static_cast<qsizetype>(header.payloadSize)
+    );
+    offset += static_cast<qsizetype>(totalSize);
+    return FrameParseResult::Frame;
+}
+
+// Compatibility wrapper: returns false both for "need more data" and for a
+// malformed header. Use parseFrameAt() to tell the two apart.
 inline bool tryParseFrame(QByteArray& buffer, MessageFrame& frame)
 {
-    if (buffer.size() < HeaderSize) {
+    qsizetype offset = 0;
+    if (parseFrameAt(buffer, offset, frame) != FrameParseResult::Frame) {
         return false;
     }
 
-    QDataStream stream(buffer);
-    stream.setByteOrder(QDataStream::BigEndian);
-    stream.setVersion(QDataStream::Qt_6_0);
-
-    stream >> frame.header.magic
-           >> frame.header.version
-           >> frame.header.type
-           >> frame.header.requestId
-           >> frame.header.payloadSize;
-
-    if (frame.header.magic != Magic || frame.header.version != Version) {
-        return false;
-    }
-
-    const int totalSize = HeaderSize + static_cast<int>(frame.header.payloadSize);
-    if (buffer.size() < totalSize) {
-        return false;
-    }
-
-    frame.payload = buffer.mid(HeaderSize, frame.header.payloadSize);
-    buffer.remove(0, totalSize);
+    buffer.remove(0, offset);
     return true;
 }
 
@@ -235,13 +281,13 @@ inline std::optional<std::vector<BlockDevice>> parseKnownDevicesPayload(const QB
     return devices;
 }
 
-inline QByteArray makeScanDevicePayload(const QString& deviceId)
+inline QByteArray makeScanDevicePayload(const QString& deviceId, const IndexPolicy &policy = {})
 {
     QByteArray payload;
     QDataStream out(&payload, QIODeviceBase::WriteOnly);
     out.setByteOrder(QDataStream::BigEndian);
     out.setVersion(QDataStream::Qt_6_0);
-    out << deviceId;
+    out << deviceId << policy.includeHidden << policy.includeSystem << policy.excludedFolders << policy.systemFolders;
     return payload;
 }
 
@@ -432,6 +478,9 @@ inline QByteArray makeLiveUpdateOperationBatchPayload(
             << operation.name
             << operation.size
             << operation.modificationTime
+            << operation.creationTime
+            << operation.flags
+            << operation.flagsMask
             << operation.isDirectory
             << operation.isSymlink
             << operation.reason;
@@ -474,6 +523,9 @@ parseLiveUpdateOperationBatchPayload(const QByteArray& payload)
            >> operation.name
            >> operation.size
            >> operation.modificationTime
+           >> operation.creationTime
+           >> operation.flags
+           >> operation.flagsMask
            >> operation.isDirectory
            >> operation.isSymlink
            >> operation.reason;

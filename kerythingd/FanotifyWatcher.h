@@ -41,7 +41,8 @@ private Q_SLOTS:
     void flushPendingEvents();
 
 private:
-    void drainEvents();
+    // Returns true when the read cap was hit and events may still be queued.
+    bool drainEvents();
     void captureEvent(const struct fanotify_event_metadata* metadata);
     void closeFanotifyFd();
 

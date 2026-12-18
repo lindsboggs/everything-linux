@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #include "AppController.h"
+#include "SystemTheme.h"
 
 #include <algorithm>
+#include <chrono>
+#include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#include <exception>
+#include <QDebug>
 #include <iostream>
 #include <QApplication>
 #include <QAction>
@@ -16,7 +25,6 @@
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QSystemTrayIcon>
 #include <QTimer>
 #include <QWidget>
 #include <QVBoxLayout>
@@ -33,6 +41,12 @@
 #include "SingleInstanceServer.h"
 
 namespace {
+    qint64 steadyClockMs()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
     struct LiveUpdateBatchSummary {
         qsizetype created = 0;
         qsizetype deleted = 0;
@@ -83,9 +97,10 @@ namespace {
 AppController::AppController(QApplication& app, QObject* parent)
     : QObject(parent),
       app_(app) {
+    indexMutationPool_.setMaxThreadCount(1);
     // Create the IPC/single-instance manager and make this controller its parent
     // so Qt cleans it up automatically with the controller.
-    instanceServer_ = new SingleInstanceServer(QStringLiteral("kerything.single_instance_server"), this);
+    instanceServer_ = new SingleInstanceServer(QStringLiteral("everything.single_instance.%1").arg(::getuid()), this);
 
     // Debounce/rate-limit live update refreshes to avoid excessive full
     // search/sort refreshes when a busy filesystem such as "/" is watched.
@@ -106,27 +121,25 @@ AppController::AppController(QApplication& app, QObject* parent)
     connect(&liveMetadataRefreshTimer_, &QTimer::timeout,
                 this, &AppController::requestLiveMetadataRefreshAllWindows);
 
-    // Set a timer to save indexes when there have been no live updates for a while.
-    dirtyIndexSaveQuietTimer_.setSingleShot(true);
-    dirtyIndexSaveQuietTimer_.setInterval(60'000);
-    connect(&dirtyIndexSaveQuietTimer_, &QTimer::timeout,
-            this, &AppController::saveDirtyIndexesNow);
-
-    // Set a timer to ensure indexes are always eventually saved, even when there
-    // have been continuous live updates.
-    dirtyIndexSaveMaxTimer_.setSingleShot(true);
-    dirtyIndexSaveMaxTimer_.setInterval(10 * 60'000);
-    connect(&dirtyIndexSaveMaxTimer_, &QTimer::timeout,
-            this, &AppController::saveDirtyIndexesNow);
-
     // When another launch asks the primary instance to open a window, route that
     // request into application logic here.
     connect(instanceServer_, &SingleInstanceServer::requestOpenWindow,
             this, &AppController::onPrimaryRequestedOpenWindow);
+    connect(instanceServer_, &SingleInstanceServer::requestOpenWindowWithSearch,
+            this, &AppController::onPrimaryRequestedOpenWindowWithSearch);
 
     // Generic command hook for future extension of additional application features.
     connect(instanceServer_, &SingleInstanceServer::requestCommand,
             this, &AppController::onPrimaryRequestedCommand);
+}
+
+AppController::~AppController()
+{
+    for (const auto& window : windows_) if (window) window->stopSearches();
+    indexMutationPool_.waitForDone();
+    for (auto& future : indexBuildFutures_) future.waitForFinished();
+    for (auto* watcher : indexSaveDeviceIdsByWatcher_.keys()) watcher->waitForFinished();
+    for (auto* watcher : indexLoadDeviceIdsByWatcher_.keys()) watcher->waitForFinished();
 }
 
 /**
@@ -162,21 +175,27 @@ AppController::AppController(QApplication& app, QObject* parent)
  * - Temporary demo code and sample request payloads are commented out but illustrate intended use cases
  *   for scanning devices.
  */
-bool AppController::start() {
+bool AppController::start(const QString& initialSearchQuery) {
+    SystemTheme::install(app_);
     // If this process is not primary, try to notify the primary instance and exit.
     if (!instanceServer_->isPrimary()) {
-        if (instanceServer_->notifyPrimary()) {
+        const QString command = initialSearchQuery.isEmpty()
+            ? QStringLiteral("OPEN_WINDOW")
+            : SingleInstanceServer::searchCommand(initialSearchQuery);
+        if (instanceServer_->notifyPrimary(command)) {
             return false;
         }
 
         // If the primary instance cannot be reached, fall back to becoming primary.
     }
 
-    // Setup tray icon
-    setupTrayIcon();
+    // Closing the last search window goes through save-before-quit
+    // (closeSearchWindow -> quitApplication); there is no tray.
+    app_.setQuitOnLastWindowClosed(false);
 
     // Create index controller
     indexController_ = new IndexController(this);
+    indexController_->setIndexPolicy(preferences_.indexPolicy());
     indexPersistenceManager_ = new IndexPersistenceManager(this);
 
     const QPointer<IndexPersistenceManager> persistenceManager = indexPersistenceManager_;
@@ -205,6 +224,14 @@ bool AppController::start() {
             updateOpenPreferencesDialog();
             Q_EMIT indexesChanged();
             requestRefreshAllWindows();
+        });
+
+    // Stale/updated marks queued behind a scan finalization landed after the
+    // caller's own refresh: show them now (queued to this thread).
+    connect(indexController_, &IndexController::deferredMetadataApplied,
+        this, [this]() {
+            updateOpenPreferencesDialog();
+            Q_EMIT indexesChanged();
         });
 
     // Start the daemon client
@@ -302,7 +329,7 @@ bool AppController::start() {
                 Q_EMIT indexesChanged();
 
                 const auto preference = preferences_.indexedDevicePreference(deviceId);
-                indexController_->updateDeviceRuntimeStateByDeviceId(
+                queueDeviceRuntimeState(
                     deviceId,
                     !mountPoints.isEmpty(),
                     !preference || preference->showOfflineResults,
@@ -457,60 +484,46 @@ bool AppController::start() {
                     return;
                 }
 
-                // Build lowercase string pool
-                indexController_->buildLowercaseStringPoolByRequestId(requestId);
-
-                // Sort by name ascending
-                indexController_->sortByNameAscendingParallelByRequestId(requestId);
-
-                // Resolve parent pointers
-                indexController_->resolveParentPointersByRequestId(requestId);
-
-                // Build trigram index
-                indexController_->buildTrigramIndexParallelByRequestId(requestId);
-
-                // Build bigram index
-                indexController_->buildBigramIndexParallelByRequestId(requestId);
-
-                // Build extension index
-                indexController_->buildExtensionIndexByRequestId(requestId);
-
-                // Mark ready
-                indexController_->setReadyState(requestId, true);
-
-                // Mark device indexed in preferences so we persist the lastIndexedAt
-                if (deviceIdMatches) {
-                    preferences_.markDeviceIndexed(deviceId);
-                    addLiveUpdateIndexedDevice(deviceId);
-
-                    if (!liveUpdatesEnabledForDevice(deviceId)) {
-                        markIndexLiveUpdatesNotContinuous(
-                            deviceId,
-                            IndexStaleReason::LiveUpdatesDisabled
-                        );
+                auto* watcher = new QFutureWatcher<bool>(this);
+                connect(watcher, &QFutureWatcher<bool>::finished, this,
+                    [this, watcher, requestId, deviceId, deviceIdMatches] {
+                        const bool published = watcher->result();
+                        watcher->deleteLater();
+                        takeTrackedScanDeviceId(requestId, deviceId);
+                        indexController_->removeRequestId(requestId);
+                        if (!published) {
+                            requestWindowStatusMessage(QStringLiteral("Index refresh failed; previous index retained."), 5000);
+                            return;
+                        }
+                        if (deviceIdMatches) {
+                            preferences_.markDeviceIndexed(deviceId);
+                            addLiveUpdateIndexedDevice(deviceId);
+                            if (!liveUpdatesEnabledForDevice(deviceId)) {
+                                markIndexLiveUpdatesNotContinuous(deviceId, IndexStaleReason::LiveUpdatesDisabled);
+                            }
+                        }
+                        if (const auto blockDevice = knownDeviceById(deviceId)) {
+                            updateIndexedDeviceRuntimeState(*blockDevice);
+                        }
+                        if (deviceIdMatches) {
+                            markIndexDirtyForDevice(deviceId);
+                            // Persist changed indexes on quit.
+                        }
+                        updateOpenPreferencesDialog();
+                        Q_EMIT indexesChanged();
+                        requestRefreshAllWindows();
+                    });
+                std::erase_if(indexBuildFutures_, [](const auto& future) { return future.isFinished(); });
+                auto future = QtConcurrent::run(&indexMutationPool_, [this, requestId] {
+                    try {
+                        return indexController_->finalizeScan(requestId);
+                    } catch (const std::exception& error) {
+                        qWarning() << "Index refresh failed:" << error.what();
+                        return false;
                     }
-                }
-
-                // Update indexed device runtime state again after scan completion,
-                // to help keep state consistent if preferences changed during the scan
-                if (const std::optional<BlockDevice> blockDevice = knownDeviceById(deviceId)) {
-                    updateIndexedDeviceRuntimeState(*blockDevice);
-                }
-
-                takeTrackedScanDeviceId(requestId, deviceId);
-
-                // Clean up the requestId as the scan has completed successfully
-                indexController_->removeRequestId(requestId);
-
-                if (deviceIdMatches) {
-                    markIndexDirtyForDevice(deviceId);
-                    saveDirtyIndexesNow();
-                }
-
-                updateOpenPreferencesDialog();
-                Q_EMIT indexesChanged();
-
-                requestRefreshAllWindows();
+                });
+                indexBuildFutures_.push_back(future);
+                watcher->setFuture(future);
             });
 
     connect(daemonClient_, &DaemonClient::scanCancelled,
@@ -634,6 +647,12 @@ bool AppController::start() {
                     }
                 }
 
+                if (status == LiveUpdateStatus::StaleNeedsRescan && reason == QStringLiteral("fanotify queue overflow")) {
+                    if (activeScanDeviceIds_.contains(deviceId) || queuedScanDeviceIds_.contains(deviceId))
+                        overflowRescanDeviceIds_.insert(deviceId);
+                    else
+                        requestOverflowRescan(deviceId);
+                }
                 switch (status) {
                     case LiveUpdateStatus::Watching:
                         requestWindowStatusMessage(
@@ -722,18 +741,91 @@ bool AppController::start() {
                     return;
                 }
 
-                const IndexController::LiveUpdateApplyResult result =
-                    indexController_->applyLiveUpdateOperations(deviceId, operations);
+                queueLiveOperations(deviceId, operations);
+                applyPendingLiveOperations();
+            });
+
+    // Primary instance opens its first window on startup.
+    if (initialSearchQuery.isEmpty()) {
+        openNewWindow();
+    } else {
+        openWindowWithSearch(initialSearchQuery);
+    }
+
+    return true;
+}
+
+bool AppController::liveOperationsWaitForScan(const QString& deviceId) const
+{
+    return activeScanDeviceIds_.contains(deviceId) || queuedScanDeviceIds_.contains(deviceId);
+}
+
+void AppController::queueLiveOperations(const QString& deviceId, const std::vector<LiveUpdateOperation>& operations)
+{
+    if (deviceId.isEmpty() || operations.empty()) return;
+    auto& pending = pendingLiveOperations_[deviceId];
+    if (!pendingLiveOperationOrder_.contains(deviceId)) pendingLiveOperationOrder_.push_back(deviceId);
+    pending.insert(pending.end(), operations.begin(), operations.end());
+    // Only a device waiting on its own scan accumulates without bound. That
+    // scan reads the drive's current state, so past the cap the backlog is
+    // dropped. A scan already running may have passed changed folders, so it
+    // is followed by one more scan, and the index is flagged stale meanwhile.
+    if (pending.size() <= MaxPendingLiveOperationsPerDevice || !liveOperationsWaitForScan(deviceId)) return;
+    std::vector<LiveUpdateOperation>().swap(pending);
+    pendingLiveOperations_.remove(deviceId);
+    pendingLiveOperationOrder_.removeAll(deviceId);
+    if (activeScanDeviceIds_.contains(deviceId)) {
+        overflowRescanDeviceIds_.insert(deviceId);
+        markLiveUpdateFailure(deviceId);
+    }
+}
+
+void AppController::applyPendingLiveOperations()
+{
+    // Gate per device: a scan of one drive holds back only that drive's
+    // events. Devices drain in arrival order (FIFO), so a busy drive whose
+    // batches keep arriving cannot starve the others.
+    if (quittingExplicitly_ || applyingLiveOperations_ || pendingLiveOperationOrder_.isEmpty()) return;
+    QString deviceId;
+    for (qsizetype i = 0; i < pendingLiveOperationOrder_.size();) {
+        const QString candidate = pendingLiveOperationOrder_.at(i);
+        const auto found = pendingLiveOperations_.find(candidate);
+        if (found == pendingLiveOperations_.end() || found->empty()) {
+            if (found != pendingLiveOperations_.end()) pendingLiveOperations_.erase(found);
+            pendingLiveOperationOrder_.removeAt(i);
+            continue;
+        }
+        if (liveOperationsWaitForScan(candidate)) {
+            ++i;
+            continue;
+        }
+        deviceId = candidate;
+        pendingLiveOperationOrder_.removeAt(i);
+        break;
+    }
+    if (deviceId.isEmpty()) return;
+    auto operations = std::move(pendingLiveOperations_[deviceId]);
+    pendingLiveOperations_.remove(deviceId);
+    applyingLiveOperations_=true;
+                auto* watcher = new QFutureWatcher<IndexController::LiveUpdateApplyResult>(this);
+                connect(watcher, &QFutureWatcher<IndexController::LiveUpdateApplyResult>::finished, this,
+                    [this, watcher, deviceId] {
+                        const auto result = watcher->result();
+                        watcher->deleteLater();
+                        applyingLiveOperations_=false;
+                        QTimer::singleShot(0,this,&AppController::applyPendingLiveOperations);
 
                 const bool indexChanged =
                     result.upserted > 0 ||
                     result.deleted > 0 ||
                     result.metadataChanged > 0;
 
+                // Dropped missing-parent entries mean silent drift from the
+                // drive, so they flag the index stale too (never a rescan).
                 const bool indexHealthChanged =
                     result.needsRescan > 0 ||
-                    result.missingParent > 0 ||
-                    result.unsupported > 0;
+                    result.unsupported > 0 ||
+                    result.droppedMissingParent > 0;
 
                 if (indexChanged || indexHealthChanged) {
                     if (indexController_->markUpdatedByDeviceId(deviceId)) {
@@ -802,190 +894,62 @@ bool AppController::start() {
                               << "\n";
                 }
 #endif
-            });
-
-    // Primary instance opens its first window on startup.
-    openNewWindow();
-
-    return true;
+                    });
+                watcher->setFuture(QtConcurrent::run(&indexMutationPool_, [this, deviceId, operations] {
+                    try {
+                        auto result=indexController_->applyLiveUpdateOperations(deviceId, operations);
+#if defined(__GLIBC__)
+                        ::malloc_trim(0);
+#endif
+                        return result;
+                    } catch (const std::exception& error) {
+                        qWarning() << "Live index update failed:" << error.what();
+                        IndexController::LiveUpdateApplyResult failed;
+                        failed.needsRescan = 1;
+                        return failed;
+                    }
+                }));
 }
 
-void AppController::setupTrayIcon()
+void AppController::queueDeviceRuntimeState(
+    const QString& deviceId,
+    bool mounted,
+    bool showOfflineResults,
+    const QStringList& mountPoints,
+    const QString& primaryMountPoint,
+    const std::vector<BlockDeviceMountInfo>& mounts,
+    const QString& devNode,
+    const QString& fsType,
+    const QString& label)
 {
-    if (trayIcon_) {
-        updateTrayIcon();
-        return;
-    }
-
-    trayMenu_ = new QMenu();
-    trayMenu_->setObjectName(QStringLiteral("kerythingTrayMenu"));
-
-    trayShowAction_ = trayMenu_->addAction(
-        QIcon::fromTheme(QStringLiteral("go-home")),
-        QStringLiteral("Show Kerything")
-    );
-    connect(trayShowAction_, &QAction::triggered, this, [this]() {
-        restoreTrayHiddenWindows(true);
+    if (!indexController_ || deviceId.isEmpty()) return;
+    // A runtime change can re-evaluate visibility and re-merge the result
+    // orders under publicationMutex_. Run it on the (single-threaded, FIFO)
+    // mutation pool, after any cache load or scan publication queued before
+    // it, and tell windows once the burst of updates has been applied.
+    ++pendingRuntimeStateUpdates_;
+    auto* watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher] {
+        runtimeStateChanged_ = watcher->result() || runtimeStateChanged_;
+        watcher->deleteLater();
+        if (--pendingRuntimeStateUpdates_ > 0 || !std::exchange(runtimeStateChanged_, false)) return;
+        updateOpenPreferencesDialog();
+        Q_EMIT indexesChanged();
+        requestRefreshAllWindows();
     });
-
-    trayHideAction_ = trayMenu_->addAction(
-        QIcon::fromTheme(QStringLiteral("window-minimize")),
-        QStringLiteral("Hide All Windows")
-    );
-    connect(trayHideAction_, &QAction::triggered, this, &AppController::hideAllWindowsToTray);
-
-    trayMenu_->addSeparator();
-
-    trayPreferencesAction_ = trayMenu_->addAction(
-        QIcon::fromTheme(QStringLiteral("configure")),
-        QStringLiteral("Preferences...")
-    );
-    connect(trayPreferencesAction_, &QAction::triggered, this, [this]() {
-        showPreferencesDialog();
-    });
-
-    trayMenu_->addSeparator();
-
-    trayQuitAction_ = trayMenu_->addAction(
-        QIcon::fromTheme(QStringLiteral("application-exit")),
-        QStringLiteral("Quit Kerything")
-    );
-    connect(trayQuitAction_, &QAction::triggered, this, &AppController::quitApplication);
-
-    trayIcon_ = new QSystemTrayIcon(this);
-    trayIcon_->setIcon(QIcon::fromTheme(
-        QStringLiteral("kerything"),
-        QIcon::fromTheme(QStringLiteral("edit-find"))
-    ));
-    trayIcon_->setToolTip(QStringLiteral("Kerything"));
-    trayIcon_->setContextMenu(trayMenu_);
-
-    connect(trayIcon_, &QSystemTrayIcon::activated,
-            this, [this](QSystemTrayIcon::ActivationReason reason) {
-                if (reason == QSystemTrayIcon::Trigger ||
-                    reason == QSystemTrayIcon::DoubleClick) {
-                    restoreTrayHiddenWindows(true);
-                }
-            });
-
-    updateTrayIcon();
-    updateTrayActions();
-}
-
-void AppController::updateTrayIcon()
-{
-    if (!trayIcon_) {
-        return;
-    }
-
-    const bool shouldShow =
-        preferences_.showTrayIcon() ||
-        preferences_.closeToTray();
-
-    if (!shouldShow && hasTrayHiddenWindows()) {
-        restoreTrayHiddenWindows(false);
-        raisePreferencesDialogSoon();
-    }
-
-    if (shouldShow && QSystemTrayIcon::isSystemTrayAvailable()) {
-        trayIcon_->show();
-    } else {
-        trayIcon_->hide();
-    }
-
-    const bool canCloseToTray =
-        preferences_.closeToTray() &&
-        closeToTrayAvailable();
-
-    app_.setQuitOnLastWindowClosed(!canCloseToTray);
-
-    updateTrayActions();
-}
-
-void AppController::hideAllWindowsToTray()
-{
-    cleanupWindows();
-    cleanupTrayHiddenWindows();
-
-    bool hidAnyWindow = false;
-
-    for (auto& window : windows_) {
-        if (!window || !window->isVisible()) {
-            continue;
-        }
-
-        if (!trayHiddenWindows_.contains(window)) {
-            trayHiddenWindows_.append(window);
-        }
-
-        window->hide();
-        hidAnyWindow = true;
-    }
-
-    updateTrayActions();
-
-    if (hidAnyWindow) {
-        showCloseToTrayMessageOnce();
-    }
-}
-
-void AppController::cleanupTrayHiddenWindows()
-{
-    for (auto it = trayHiddenWindows_.begin(); it != trayHiddenWindows_.end(); ) {
-        if (it->isNull()) {
-            it = trayHiddenWindows_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-void AppController::updateTrayActions()
-{
-    cleanupWindows();
-    cleanupTrayHiddenWindows();
-
-    bool hasVisibleWindow = false;
-    for (const auto& window : windows_) {
-        if (window && window->isVisible()) {
-            hasVisibleWindow = true;
-            break;
-        }
-    }
-
-    if (trayHideAction_) {
-        trayHideAction_->setEnabled(hasVisibleWindow);
-        trayHideAction_->setToolTip(
-            hasVisibleWindow
-                ? QStringLiteral("Hide all visible Kerything windows")
-                : QStringLiteral("No visible Kerything windows to hide")
-        );
-    }
-
-    if (!trayShowAction_) {
-        return;
-    }
-
-    const int hiddenWindowCount = trayHiddenWindowCount();
-
-    if (hiddenWindowCount <= 0) {
-        trayShowAction_->setText(QStringLiteral("Show Kerything"));
-        trayShowAction_->setToolTip(QStringLiteral("Show or create a Kerything window"));
-        return;
-    }
-
-    if (hiddenWindowCount == 1) {
-        trayShowAction_->setText(QStringLiteral("Show Hidden Window"));
-        trayShowAction_->setToolTip(QStringLiteral("Restore the hidden Kerything window"));
-        return;
-    }
-
-    trayShowAction_->setText(
-        QStringLiteral("Show %1 Hidden Windows").arg(hiddenWindowCount)
-    );
-    trayShowAction_->setToolTip(
-        QStringLiteral("Restore %1 hidden Kerything windows").arg(hiddenWindowCount)
-    );
+    watcher->setFuture(QtConcurrent::run(&indexMutationPool_,
+        [controller = indexController_, deviceId, mounted, showOfflineResults, mountPoints, primaryMountPoint,
+         mounts, devNode, fsType, label] {
+            try {
+                const auto before = controller->worldSnapshot();
+                controller->updateDeviceRuntimeStateByDeviceId(deviceId, mounted, showOfflineResults, mountPoints,
+                    primaryMountPoint, mounts, devNode, fsType, label);
+                return controller->worldSnapshot() != before;
+            } catch (const std::exception& error) {
+                qWarning() << "Device runtime state update failed:" << error.what();
+                return false;
+            }
+        }));
 }
 
 void AppController::maybeQuitAfterLastWindowClosed()
@@ -995,23 +959,13 @@ void AppController::maybeQuitAfterLastWindowClosed()
     }
 
     cleanupWindows();
-    cleanupTrayHiddenWindows();
 
     if (!windows_.isEmpty()) {
         return;
     }
 
-    const bool canCloseToTray =
-        preferences_.closeToTray() &&
-        closeToTrayAvailable();
-
-    if (canCloseToTray) {
-        return;
-    }
-
     for (QWidget* widget : QApplication::topLevelWidgets()) {
         if (!widget ||
-            widget == trayMenu_ ||
             !widget->isVisible() ||
             !widget->isWindow()) {
             continue;
@@ -1020,143 +974,20 @@ void AppController::maybeQuitAfterLastWindowClosed()
         return;
     }
 
-    app_.setQuitOnLastWindowClosed(true);
-    app_.quit();
+    quitApplication();
 }
 
-int AppController::trayHiddenWindowCount() const
-{
-    int count = 0;
-
-    for (const auto& window : trayHiddenWindows_) {
-        if (window) {
-            ++count;
-        }
-    }
-
-    return count;
-}
-
-bool AppController::hasTrayHiddenWindows() const
-{
-    return trayHiddenWindowCount() > 0;
-}
-
-bool AppController::hasOtherVisibleWindows(const MainWindow* closingWindow) const
-{
-    for (const auto& window : windows_) {
-        if (!window || window == closingWindow) {
-            continue;
-        }
-
-        if (window->isVisible()) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool AppController::restoreTrayHiddenWindows(bool activateRestoredWindow)
+bool AppController::closeSearchWindow(MainWindow* closingWindow)
 {
     cleanupWindows();
-    cleanupTrayHiddenWindows();
-
-    bool restoredAnyWindow = false;
-    MainWindow* windowToActivate = nullptr;
-
-    for (auto& window : trayHiddenWindows_) {
-        if (!window) {
-            continue;
-        }
-
-        if (window->isMinimized()) {
-            window->showNormal();
-        } else {
-            window->show();
-        }
-
-        restoredAnyWindow = true;
-        windowToActivate = window;
-    }
-
-    trayHiddenWindows_.clear();
-    updateTrayActions();
-
-    if (!restoredAnyWindow) {
-        presentExistingWindow();
-        return false;
-    }
-
-    if (activateRestoredWindow && windowToActivate) {
-        windowToActivate->raise();
-        windowToActivate->activateWindow();
-    }
-
+    for (const auto& window : windows_)
+        if (window && window != closingWindow && window->isVisible()) return false;
+    if (quittingExplicitly_) return false;
+    quitApplication(closingWindow);
     return true;
 }
 
-void AppController::raisePreferencesDialogSoon()
-{
-    if (!preferencesDialog_) {
-        return;
-    }
-
-    QPointer<PreferencesDialog> dialog = preferencesDialog_;
-
-    auto raiseDialog = [dialog]() {
-        if (!dialog) {
-            return;
-        }
-
-        dialog->show();
-        dialog->raise();
-        dialog->activateWindow();
-    };
-
-    QTimer::singleShot(0, this, raiseDialog);
-    QTimer::singleShot(50, this, raiseDialog);
-}
-
-bool AppController::closeToTrayAvailable() const
-{
-    return trayIcon_ &&
-           trayIcon_->isVisible() &&
-           QSystemTrayIcon::isSystemTrayAvailable();
-}
-
-void AppController::maybeShowCloseToTrayNoticeForClosingWindow(MainWindow* closingWindow)
-{
-    if (quittingExplicitly_ ||
-        !preferences_.closeToTray() ||
-        !closeToTrayAvailable() ||
-        hasOtherVisibleWindows(closingWindow)) {
-        return;
-    }
-
-    showCloseToTrayMessageOnce();
-}
-
-void AppController::showCloseToTrayMessageOnce()
-{
-    if (!preferences_.showCloseToTrayNotification() ||
-        closeToTrayMessageShown_ ||
-        !trayIcon_ ||
-        !trayIcon_->isVisible()) {
-        return;
-    }
-
-    closeToTrayMessageShown_ = true;
-
-    trayIcon_->showMessage(
-        QStringLiteral("Kerything is still running"),
-        QStringLiteral("Open Kerything again or use the tray icon menu to show a window or quit."),
-        QSystemTrayIcon::Information,
-        5000
-    );
-}
-
-void AppController::quitApplication()
+void AppController::quitApplication(MainWindow* lastWindow)
 {
     if (quittingExplicitly_) {
         return;
@@ -1165,16 +996,23 @@ void AppController::quitApplication()
     quittingExplicitly_ = true;
     quitAfterPendingIndexSaves_ = true;
 
-    dirtyIndexSaveQuietTimer_.stop();
-    dirtyIndexSaveMaxTimer_.stop();
 
     cleanupWindows();
-    cleanupTrayHiddenWindows();
 
-    for (auto& window : windows_) {
-        if (window) {
-            window->hide();
+    // Save before hiding: Quit Everything does not send closeEvent to windows.
+    // If several windows are open, the active window (or the last window
+    // being closed) supplies the next startup. All windows share one batch,
+    // so quitting rewrites the settings file at most once.
+    auto* active = lastWindow ? lastWindow : qobject_cast<MainWindow*>(app_.activeWindow());
+    {
+        const Preferences::Batch batch(preferences_);
+        for (auto& window : windows_) {
+            if (window && window != active) window->saveWindowPreferences(preferences_);
         }
+        if (active) active->saveWindowPreferences(preferences_);
+    }
+    for (auto& window : windows_) {
+        if (window) window->hide();
     }
 
     saveDirtyIndexesNow();
@@ -1268,14 +1106,14 @@ void AppController::updateSavingBeforeQuitDialog()
 
     QString text = QStringLiteral(
         "<b>Saving indexes before quitting…</b><br>"
-        "Kerything is saving updated indexes so searches are available next time it starts."
+        "Everything is saving updated indexes so searches are available next time it starts."
     );
 
     if (savingBeforeQuitNowButton_ && savingBeforeQuitNowButton_->isVisible()) {
         text += QStringLiteral(
             "<br><br>"
             "<b>This is taking longer than expected.</b><br>"
-            "You can quit now; Kerything will use the previous saved indexes next time."
+            "You can quit now; Everything will use the previous saved indexes next time."
         );
     }
 
@@ -1284,19 +1122,10 @@ void AppController::updateSavingBeforeQuitDialog()
 
 void AppController::quitNowWithoutWaitingForIndexSaves()
 {
-    if (trayIcon_ && trayIcon_->isVisible()) {
-        trayIcon_->showMessage(
-            QStringLiteral("Kerything quit before saving all indexes"),
-            QStringLiteral("Previous saved indexes will be used next time."),
-            QSystemTrayIcon::Warning,
-            7000
-        );
-    }
-
     finishQuitApplication();
 }
 
-void AppController::openNewWindow(MainWindow* sourceWindow) {
+MainWindow* AppController::openNewWindow(MainWindow* sourceWindow) {
     // Clean up any stale pointers before adding a new one.
     cleanupWindows();
 
@@ -1314,7 +1143,11 @@ void AppController::openNewWindow(MainWindow* sourceWindow) {
         if (!preferences_.carrySearchOptionsToNewWindows()) {
             state.matchCaseEnabled = false;
             state.matchWholeWordEnabled = false;
-            state.regexEnabled = false;
+            state.regexEnabled = preferences_.searchOption("regex");
+            state.matchCaseEnabled = preferences_.searchOption("matchCase");
+            state.matchWholeWordEnabled = preferences_.searchOption("wholeWord");
+            state.matchPathEnabled = preferences_.searchOption("matchPath");
+            state.ignoreAccentsEnabled = preferences_.searchOption("ignoreAccents");
         }
 
         if (!preferences_.carrySearchTextToNewWindows()) {
@@ -1329,7 +1162,7 @@ void AppController::openNewWindow(MainWindow* sourceWindow) {
         if (!preferences_.carryWindowSizeAndColumnWidthsToNewWindows()) {
             state.windowSize = QSize();
             state.columnWidths.clear();
-            state.splitterSizes.clear();
+            state.columnState.clear();
         }
 
         stateToCarry = std::move(state);
@@ -1343,8 +1176,6 @@ void AppController::openNewWindow(MainWindow* sourceWindow) {
     // When the window is destroyed, remove its pointer from the controller list.
     connect(window, &QObject::destroyed, this, [this, window]() {
         windows_.removeAll(window);
-        trayHiddenWindows_.removeAll(window);
-        updateTrayActions();
 
         QTimer::singleShot(0, this, [this]() {
             maybeQuitAfterLastWindowClosed();
@@ -1356,20 +1187,25 @@ void AppController::openNewWindow(MainWindow* sourceWindow) {
     window->raise();
     window->activateWindow();
 
-    updateTrayActions();
+    return window;
+}
+
+MainWindow* AppController::openWindowWithSearch(const QString& query)
+{
+    auto* window = openNewWindow();
+
+    // Same path as opening a bookmark: keep the window's restored state and
+    // replace only the search text, which also starts the search.
+    auto state = window->newWindowState();
+    state.searchText = query;
+    window->applyNewWindowState(state);
+    return window;
 }
 
 void AppController::openWindowForLaunchRequest()
 {
-    const bool restoredHiddenWindows =
-        hasTrayHiddenWindows() && restoreTrayHiddenWindows(true);
-
     if (preferences_.createNewWindowOnLaunch()) {
         openNewWindow();
-        return;
-    }
-
-    if (restoredHiddenWindows) {
         return;
     }
 
@@ -1431,6 +1267,10 @@ void AppController::showPreferencesDialog(PreferencesDialogPage initialPage)
         preferencesDialog_ = nullptr;
     });
 
+    connect(dialog, &PreferencesDialog::indexPolicyApplied,this,[this] {
+        applyIndexPolicy(preferences_.indexPolicy());
+    });
+
     connect(dialog, &PreferencesDialog::preferencesApplied,
             this, &AppController::applyDevicePreferenceChanges);
 
@@ -1458,23 +1298,6 @@ void AppController::showPreferencesDialog(PreferencesDialogPage initialPage)
     connect(dialog, &PreferencesDialog::showFiltersDropdownApplied,
             this, &AppController::setShowFiltersDropdown);
 
-    connect(dialog, &PreferencesDialog::showPreviewPaneApplied,
-            this, &AppController::setShowPreviewPane);
-
-    connect(dialog, &PreferencesDialog::trayPreferencesApplied,
-            this, [this](bool showTrayIcon, bool closeToTray) {
-                Q_UNUSED(showTrayIcon);
-                Q_UNUSED(closeToTray);
-
-                updateTrayIcon();
-
-                if (preferences_.closeToTray() && !closeToTrayAvailable()) {
-                    requestWindowStatusMessage(
-                        QStringLiteral("System tray is not available in this desktop session."),
-                        6000
-                    );
-                }
-            });
 
     connect(dialog, &PreferencesDialog::searchResultHighlightingApplied,
             this, [this](bool enabled) {
@@ -1578,27 +1401,32 @@ void AppController::forgetIndex(const QString& deviceId)
         return;
     }
 
+    const auto preference = preferences_.indexedDevicePreference(deviceId);
+    preferences_.forgetDevice(deviceId);
+    dirtyIndexDeviceIds_.remove(deviceId);
     cancelActiveScansForDevice(deviceId, false);
     removeLiveUpdateIndexedDevice(deviceId);
-
-    if (!indexController_->removeDeviceByDeviceId(deviceId)) {
-        requestWindowStatusMessage(
-            QStringLiteral("Index was already removed."),
-            3000
-        );
-        return;
-    }
-
-    trimSortScratchAllWindows();
-    updateOpenPreferencesDialog();
-    Q_EMIT indexesChanged();
-
-    requestWindowStatusMessage(
-        QStringLiteral("Index forgotten."),
-        3000
-    );
-
-    requestRefreshAllWindows();
+    std::erase_if(pendingIndexLoads_, [&](const auto& s) { return s.deviceId == deviceId; });
+    std::vector<QFuture<IndexSaveResult>> saves;
+    for (auto it = indexSaveDeviceIdsByWatcher_.begin(); it != indexSaveDeviceIdsByWatcher_.end(); ++it)
+        if (it.value() == deviceId) saves.push_back(it.key()->future());
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
+        const auto error = watcher->result(); watcher->deleteLater();
+        trimSortScratchAllWindows(); updateOpenPreferencesDialog(); Q_EMIT indexesChanged(); requestRefreshAllWindows();
+        requestWindowStatusMessage(error.isEmpty() ? "Index forgotten; indexing disabled for this drive." : "Index forgotten; cache removal failed: " + error, 7000);
+    });
+    watcher->setFuture(QtConcurrent::run(&indexMutationPool_, [this, deviceId, preference, saves = std::move(saves)]() mutable {
+        for (auto& save : saves) save.waitForFinished();
+        indexController_->removeDeviceByDeviceId(deviceId);
+        QString error;
+        if (!indexPersistenceManager_->removeSavedIndex(deviceId, &error) && error.isEmpty()) error = "Could not remove saved index";
+        if (preference && !preference->legacyDeviceId.isEmpty()) {
+            QString legacyError; if (!indexPersistenceManager_->removeSavedIndex(preference->legacyDeviceId, &legacyError) && legacyError.isEmpty()) legacyError = "Could not remove legacy index";
+            if (error.isEmpty()) error = legacyError;
+        }
+        return error;
+    }));
 }
 
 void AppController::deleteSavedIndex(const QString& deviceId)
@@ -1863,12 +1691,6 @@ bool AppController::showFiltersDropdown() const
     return preferences_.showFiltersDropdown();
 }
 
-bool AppController::showPreviewPane() const
-{
-    return preferences_.showPreviewPane();
-}
-
-
 bool AppController::carryFilterToNewWindows() const
 {
     return preferences_.carryFilterToNewWindows();
@@ -1978,6 +1800,36 @@ std::vector<IndexSummary> AppController::refreshableIndexSummaries() const
     return out;
 }
 
+void AppController::applyIndexPolicy(const IndexPolicy& policy)
+{
+    // The mutation pool is single-threaded, so policies apply in the order requested.
+    auto *watcher=new QFutureWatcher<bool>(this);
+    connect(watcher,&QFutureWatcher<bool>::finished,this,[this,watcher] {
+        watcher->deleteLater(); Q_EMIT indexesChanged(); requestRefreshAllWindows();
+    });
+    auto future=QtConcurrent::run(&indexMutationPool_,[this,policy] {indexController_->setIndexPolicy(policy); return true;});
+    indexBuildFutures_.push_back(future);watcher->setFuture(future);
+}
+
+void AppController::setIndexVisibility(bool includeHidden, bool includeSystem)
+{
+    IndexPolicy policy = preferences_.indexPolicy();
+
+    if (policy.includeHidden == includeHidden && policy.includeSystem == includeSystem) {
+        return;
+    }
+
+    policy.includeHidden = includeHidden;
+    policy.includeSystem = includeSystem;
+    preferences_.setIndexPolicy(policy);
+
+    if (preferencesDialog_) {
+        preferencesDialog_->setIndexVisibility(includeHidden, includeSystem);
+    }
+
+    applyIndexPolicy(policy);
+}
+
 void AppController::setShowFiltersDropdown(bool enabled)
 {
     const bool wasEnabled = preferences_.showFiltersDropdown();
@@ -2001,22 +1853,6 @@ void AppController::setShowFiltersDropdown(bool enabled)
     );
 }
 
-void AppController::setShowPreviewPane(bool enabled)
-{
-    const bool wasEnabled = preferences_.showPreviewPane();
-
-    if (wasEnabled == enabled) {
-        return;
-    }
-
-    preferences_.setShowPreviewPane(enabled);
-    Q_EMIT showPreviewPaneChanged(enabled);
-
-    if (preferencesDialog_) {
-        preferencesDialog_->setShowPreviewPane(enabled);
-    }
-}
-
 IndexController* AppController::indexController() const noexcept {
     return indexController_;
 }
@@ -2024,6 +1860,16 @@ IndexController* AppController::indexController() const noexcept {
 void AppController::onPrimaryRequestedOpenWindow() {
     // IPC request from another process: follow the user's launch behavior preference.
     openWindowForLaunchRequest();
+}
+
+void AppController::onPrimaryRequestedOpenWindowWithSearch(const QString& query) {
+    // A launch with -s/--path always gets its own window, so it never replaces
+    // the search in a window the user is working in.
+    if (query.isEmpty()) {
+        openWindowForLaunchRequest();
+    } else {
+        openWindowWithSearch(query);
+    }
 }
 
 void AppController::onPrimaryRequestedCommand(const QString& command) {
@@ -2086,8 +1932,12 @@ void AppController::startAsyncIndexLoad(const QString& deviceId)
         return;
     }
 
-    if (!indexPersistenceManager_->hasSavedIndex(deviceId)) {
-        return;
+    QString savedId = deviceId;
+    if (!indexPersistenceManager_->hasSavedIndex(savedId)) {
+        const auto preference = preferences_.indexedDevicePreference(deviceId);
+        if (!preference || preference->legacyDeviceId.isEmpty() ||
+            !indexPersistenceManager_->hasSavedIndex(preference->legacyDeviceId)) return;
+        savedId = preference->legacyDeviceId;
     }
 
     loadingIndexDeviceIds_.insert(deviceId);
@@ -2104,12 +1954,13 @@ void AppController::startAsyncIndexLoad(const QString& deviceId)
 
     IndexPersistenceManager* persistenceManager = indexPersistenceManager_;
 
-    watcher->setFuture(QtConcurrent::run([persistenceManager, deviceId]() {
+    watcher->setFuture(QtConcurrent::run([persistenceManager, deviceId, savedId]() {
         IndexLoadResult result;
         result.deviceId = deviceId;
 
         QString errorText;
-        result.snapshot = persistenceManager->loadCoreSnapshot(deviceId, &errorText);
+        result.snapshot = persistenceManager->loadCoreSnapshot(savedId, &errorText);
+        if (result.snapshot) result.snapshot->deviceId = deviceId;
         result.success = result.snapshot.has_value();
         result.errorText = errorText;
 
@@ -2132,41 +1983,58 @@ void AppController::onAsyncIndexLoadFinished()
     IndexLoadResult result = watcher->result();
     watcher->deleteLater();
 
-    if (!result.success || !result.snapshot) {
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cerr << "GUI: failed to load saved index"
-                  << " deviceId=" << result.deviceId.toStdString()
-                  << " error=" << result.errorText.toStdString()
-                  << "\n";
-#endif
-        return;
+    const auto loadPreference = preferences_.indexedDevicePreference(result.deviceId);
+    if (result.success && result.snapshot && loadPreference && loadPreference->enabled) {
+        // Saved mount paths are hints, never evidence that a drive is present.
+        result.snapshot->mounted = false;
+        // Retain last-known mount geometry for cached result ordering only.
+        // FileModel gates every local URL on mounted, never on these hints.
+        if (const auto preference = preferences_.indexedDevicePreference(result.deviceId)) {
+            result.snapshot->showOfflineResults = preference->showOfflineResults;
+        }
+        if (const auto device = knownDeviceById(result.deviceId)) {
+            result.snapshot->mounted = device->mounted;
+            result.snapshot->mountPoints = device->mountPoints;
+            result.snapshot->primaryMountPoint = device->primaryMountPoint;
+            result.snapshot->mounts = device->mounts;
+        }
+        pendingIndexLoads_.push_back(std::move(*result.snapshot));
     }
+    if (!loadingIndexDeviceIds_.isEmpty() || pendingIndexLoads_.empty()) return;
 
-    const std::optional<IndexedDevicePreference> preference =
-        preferences_.indexedDevicePreference(result.deviceId);
-
-    if (preference) {
-        result.snapshot->showOfflineResults = preference->showOfflineResults;
-    }
-
-    if (!indexController_->addDeviceFromCoreSnapshot(std::move(*result.snapshot))) {
-        return;
-    }
-
-    if (const std::optional<BlockDevice> blockDevice = knownDeviceById(result.deviceId)) {
-        updateIndexedDeviceRuntimeState(*blockDevice);
-    }
-
-    addLiveUpdateIndexedDevice(result.deviceId);
-
-    updateOpenPreferencesDialog();
-    Q_EMIT indexesChanged();
-    requestRefreshAllWindows();
-
-    requestWindowStatusMessage(
-        QStringLiteral("Loaded saved index."),
-        3000
-    );
+    // Merge the saved device sort orders once, on the mutation worker, rather
+    // than rebuilding all three world orders for every completed file read.
+    auto snapshots = std::move(pendingIndexLoads_);
+    pendingIndexLoads_.clear();
+    QStringList deviceIds;
+    for (const auto& snapshot : snapshots) deviceIds.push_back(snapshot.deviceId);
+    auto* install = new QFutureWatcher<bool>(this);
+    connect(install, &QFutureWatcher<bool>::finished, this, [this, install, deviceIds] {
+        const bool loaded = install->result();
+        install->deleteLater();
+        if (!loaded) return;
+        for (const auto& deviceId : deviceIds) {
+            if (const auto device = knownDeviceById(deviceId)) updateIndexedDeviceRuntimeState(*device);
+            addLiveUpdateIndexedDevice(deviceId);
+            const auto pref = preferences_.indexedDevicePreference(deviceId);
+            if (pref && !pref->legacyDeviceId.isEmpty() && !indexPersistenceManager_->hasSavedIndex(deviceId)) maybeSaveIndexForDevice(deviceId);
+        }
+        updateOpenPreferencesDialog();
+        Q_EMIT indexesChanged();
+        requestRefreshAllWindows();
+        requestWindowStatusMessage(QStringLiteral("Loaded saved indexes."), 3000);
+    });
+    auto future = QtConcurrent::run(&indexMutationPool_, [this, snapshots = std::move(snapshots)]() mutable {
+        try {
+            return indexController_->addDevicesFromCoreSnapshots(std::move(snapshots));
+        } catch (const std::exception& error) {
+            qWarning() << "Saved index installation failed:" << error.what();
+            return false;
+        }
+    });
+    std::erase_if(indexBuildFutures_, [](const auto& future) { return future.isFinished(); });
+    indexBuildFutures_.push_back(future);
+    install->setFuture(future);
 }
 
 void AppController::maybeSaveIndexForDevice(const QString& deviceId)
@@ -2229,7 +2097,8 @@ void AppController::startAsyncIndexSave(
             IndexSaveResult result;
             result.deviceId = snapshot.deviceId;
             result.recordCount = static_cast<qsizetype>(snapshot.fileRecords.size());
-            result.stringPoolBytes = static_cast<qsizetype>(snapshot.stringPool.size());
+            result.stringPoolBytes = static_cast<qsizetype>(snapshot.namePoolSize());
+            result.contentRevision=snapshot.contentRevision;
 
             QString errorText;
             result.success = persistenceManager->saveCoreSnapshot(snapshot, &errorText);
@@ -2253,6 +2122,7 @@ void AppController::onAsyncIndexSaveFinished()
     savingIndexDeviceIds_.remove(trackedDeviceId);
 
     const IndexSaveResult result = watcher->result();
+    if(result.success)savedContentRevisions_[result.deviceId]=result.contentRevision;
     watcher->deleteLater();
 
     if (!result.success) {
@@ -2261,7 +2131,11 @@ void AppController::onAsyncIndexSaveFinished()
                   << " error=" << result.errorText.toStdString()
                   << "\n";
         dirtyIndexDeviceIds_.insert(result.deviceId);
-        scheduleDirtyIndexSave();
+        if(quitAfterPendingIndexSaves_) {
+            showSavingBeforeQuitDialog();
+            if(savingBeforeQuitLabel_)savingBeforeQuitLabel_->setText(QStringLiteral("Index save failed: %1<br>The previous saved index is intact.").arg(result.errorText.toHtmlEscaped()));
+            if(savingBeforeQuitNowButton_)savingBeforeQuitNowButton_->setVisible(true);
+        }
         return;
     }
 
@@ -2273,11 +2147,10 @@ void AppController::onAsyncIndexSaveFinished()
                   << "\n";
 #endif
 
+#if defined(__GLIBC__)
+    QTimer::singleShot(0, this, [] { ::malloc_trim(0); });
+#endif
     updateOpenPreferencesDialog();
-
-    if (dirtyIndexDeviceIds_.contains(result.deviceId)) {
-        scheduleDirtyIndexSave();
-    }
 
     if (quitAfterPendingIndexSaves_) {
         if (savingIndexDeviceIds_.isEmpty()) {
@@ -2301,29 +2174,14 @@ void AppController::markIndexDirtyForDevice(const QString& deviceId)
         return;
     }
 
+    const auto snapshot=indexController_->coreSnapshotForDeviceId(deviceId);
+    if(snapshot&&snapshot->contentRevision==savedContentRevisions_.value(deviceId)&&indexPersistenceManager_->hasSavedIndex(deviceId))return;
+    // The index is persisted on exit, not rewritten while live events arrive.
     dirtyIndexDeviceIds_.insert(deviceId);
-    scheduleDirtyIndexSave();
-}
-
-void AppController::scheduleDirtyIndexSave()
-{
-    if (dirtyIndexDeviceIds_.isEmpty()) {
-        dirtyIndexSaveQuietTimer_.stop();
-        dirtyIndexSaveMaxTimer_.stop();
-        return;
-    }
-
-    dirtyIndexSaveQuietTimer_.start();
-
-    if (!dirtyIndexSaveMaxTimer_.isActive()) {
-        dirtyIndexSaveMaxTimer_.start();
-    }
 }
 
 void AppController::saveDirtyIndexesNow()
 {
-    dirtyIndexSaveQuietTimer_.stop();
-    dirtyIndexSaveMaxTimer_.stop();
 
     const QSet<QString> dirtyDeviceIds = dirtyIndexDeviceIds_;
     dirtyIndexDeviceIds_.clear();
@@ -2388,7 +2246,7 @@ void AppController::handleKnownDevicesUpdated(quint32 requestId, const std::vect
 
         const auto preference = preferences_.indexedDevicePreference(previousDevice.deviceId);
 
-        indexController_->updateDeviceRuntimeStateByDeviceId(
+        queueDeviceRuntimeState(
             previousDevice.deviceId,
             false,
             !preference || preference->showOfflineResults
@@ -2512,6 +2370,7 @@ qsizetype AppController::scanEnabledKnownDevices(
     qsizetype scansStarted = 0;
 
     for (const BlockDevice& blockDevice : blockDevices) {
+        if (!blockDevice.mounted) continue;
         if (!preferences_.isDeviceEnabled(blockDevice.deviceId)) {
             continue;
         }
@@ -2532,7 +2391,8 @@ qsizetype AppController::scanEnabledKnownDevices(
             !preference->refreshOnStartup &&
             preference->saveIndexToDisk &&
             indexPersistenceManager_ &&
-            indexPersistenceManager_->hasSavedIndex(blockDevice.deviceId)) {
+            (indexPersistenceManager_->hasSavedIndex(blockDevice.deviceId) ||
+             (!preference->legacyDeviceId.isEmpty() && indexPersistenceManager_->hasSavedIndex(preference->legacyDeviceId)))) {
 #ifdef KERYTHING_ENABLE_LOGGING
             std::cout << "GUI: skipping startup scan because saved index is available and refreshOnStartup=false"
                       << " deviceId=" << blockDevice.deviceId.toStdString()
@@ -2559,26 +2419,7 @@ qsizetype AppController::scanEnabledKnownDevices(
             }
         }
 
-        const QByteArray payload = Protocol::makeScanDevicePayload(blockDevice.deviceId);
-
-        quint32 requestId = 0;
-        if (!daemonClient_->sendRequest(Protocol::MessageType::ScanDevice, payload, &requestId)) {
-            std::cerr << "GUI: failed to send ScanDevice request for deviceId="
-                      << blockDevice.deviceId.toStdString()
-                      << "\n";
-            continue;
-        }
-
-        scanRequestDeviceIds_.insert(requestId, blockDevice.deviceId);
-        activeScanDeviceIds_.insert(blockDevice.deviceId);
-        ++scansStarted;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cout << "GUI: ScanDevice request sent requestId=" << requestId
-                  << " deviceId=" << blockDevice.deviceId.toStdString()
-                  << " fsType=" << blockDevice.fsType.toStdString()
-                  << "\n";
-#endif
+        if (requestScanForDeviceId(blockDevice.deviceId)) ++scansStarted;
     }
 
     return scansStarted;
@@ -2611,7 +2452,7 @@ void AppController::applyDevicePreferenceChanges(const QList<DevicePreferenceCha
             if (const std::optional<BlockDevice> blockDevice = knownDeviceById(change.deviceId)) {
                 updateIndexedDeviceRuntimeState(*blockDevice);
             } else {
-                indexController_->updateDeviceRuntimeStateByDeviceId(
+                queueDeviceRuntimeState(
                     change.deviceId,
                     false,
                     change.showOfflineResults
@@ -2749,13 +2590,13 @@ void AppController::updateIndexedDeviceRuntimeState(const BlockDevice& blockDevi
 {
     const auto preference = preferences_.indexedDevicePreference(blockDevice.deviceId);
 
-    indexController_->updateDeviceRuntimeStateByDeviceId(
+    queueDeviceRuntimeState(
         blockDevice.deviceId,
         blockDevice.mounted,
         !preference || preference->showOfflineResults,
         blockDevice.mountPoints,
         blockDevice.primaryMountPoint,
-        blockDevice.mounts
+        blockDevice.mounts, blockDevice.devNode, blockDevice.fsType, blockDevice.label
     );
 }
 
@@ -2764,6 +2605,13 @@ void AppController::updateIndexedDeviceRuntimeStates(const std::vector<BlockDevi
     for (const BlockDevice& blockDevice : blockDevices) {
         updateIndexedDeviceRuntimeState(blockDevice);
     }
+    for (const auto& summary : indexController_->indexSummaries()) {
+        if (std::ranges::none_of(blockDevices, [&](const auto& d) { return d.deviceId == summary.deviceId; })) {
+            const auto pref = preferences_.indexedDevicePreference(summary.deviceId);
+            queueDeviceRuntimeState(summary.deviceId, false, !pref || pref->showOfflineResults);
+        }
+    }
+
 }
 
 std::vector<BlockDevice> AppController::devicesNeedingScanAfterKnownDeviceUpdate(
@@ -2870,22 +2718,17 @@ bool AppController::requestScanForDeviceId(const QString& deviceId)
         preferences_.indexedDevicePreference(deviceId);
 
     if (!blockDevice->mounted) {
-        const bool canScanUnmounted = DeviceCapabilities::deviceSupportsUnmountedScanning(*blockDevice);
-        const bool scanWhenUnmounted =
-            canScanUnmounted && preference && preference->scanWhenUnmounted;
-
-        if (!scanWhenUnmounted) {
-            requestWindowStatusMessage(
-                canScanUnmounted
-                    ? QStringLiteral("Cannot refresh index: device is not mounted.")
-                    : QStringLiteral("Cannot refresh index: this filesystem must be mounted to scan."),
-                5000
-            );
-            return false;
-        }
+        requestWindowStatusMessage("Cannot refresh index: drive is offline.", 5000);
+        return false;
     }
 
-    const QByteArray payload = Protocol::makeScanDevicePayload(deviceId);
+    if (!activeScanDeviceIds_.empty()) {
+        if (!queuedScanDeviceIds_.contains(deviceId)) queuedScanDeviceIds_.append(deviceId);
+        return true;
+    }
+
+    // Index everything; exclusions affect only the GUI's published result view.
+    const QByteArray payload = Protocol::makeScanDevicePayload(deviceId, IndexPolicy{});
 
     quint32 requestId = 0;
     if (!daemonClient_->sendRequest(Protocol::MessageType::ScanDevice, payload, &requestId)) {
@@ -2897,6 +2740,7 @@ bool AppController::requestScanForDeviceId(const QString& deviceId)
 
     scanRequestDeviceIds_.insert(requestId, deviceId);
     activeScanDeviceIds_.insert(deviceId);
+    overflowRescanBackoff_.noteScanStarted(deviceId);
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cout << "GUI: ScanDevice request sent requestId=" << requestId
@@ -2940,9 +2784,41 @@ QString AppController::takeTrackedScanDeviceId(quint32 requestId, const QString&
 
     if (!deviceId.isEmpty()) {
         activeScanDeviceIds_.remove(deviceId);
+        // A stream lost during the scan means it may have missed changes: one
+        // more scan is owed, spaced by the overflow cooldown so heavy writes
+        // cannot chain full rescans back to back.
+        const bool overflowedDuringScan = overflowRescanDeviceIds_.remove(deviceId);
+        overflowRescanBackoff_.noteScanFinished(deviceId, steadyClockMs(), overflowedDuringScan);
+        if (overflowedDuringScan && !queuedScanDeviceIds_.contains(deviceId))
+            requestOverflowRescan(deviceId);
     }
 
+    QTimer::singleShot(0, this, [this] {
+        while (activeScanDeviceIds_.empty() && !queuedScanDeviceIds_.empty())
+            requestScanForDeviceId(queuedScanDeviceIds_.takeFirst());
+        applyPendingLiveOperations();
+    });
     return deviceId;
+}
+
+void AppController::requestOverflowRescan(const QString& deviceId)
+{
+    const auto decision = overflowRescanBackoff_.requestRescan(deviceId, steadyClockMs());
+    switch (decision.action) {
+        case OverflowRescanBackoff::Action::RescanNow:
+            requestScanForDeviceId(deviceId);
+            break;
+        case OverflowRescanBackoff::Action::AlreadyDeferred:
+            break;
+        case OverflowRescanBackoff::Action::Deferred:
+            // The index stays flagged stale meanwhile. A manual or mount scan
+            // started before this fires cancels it (takeDeferred() is false).
+            QTimer::singleShot(std::chrono::milliseconds(decision.delayMs), this, [this, deviceId] {
+                if (quittingExplicitly_ || !overflowRescanBackoff_.takeDeferred(deviceId)) return;
+                requestScanForDeviceId(deviceId);
+            });
+            break;
+    }
 }
 
 void AppController::addLiveUpdateIndexedDevice(const QString& deviceId)
@@ -3041,19 +2917,9 @@ void AppController::syncLiveUpdateDevices()
     }
 
     QStringList deviceIds;
-    QSet<QString> unsupportedDeviceIds;
 
-    for (const QString& deviceId : liveUpdateIndexedDeviceIds_) {
-        if (liveUpdatesEnabledForDevice(deviceId)) {
-            deviceIds << deviceId;
-        } else {
-            unsupportedDeviceIds.insert(deviceId);
-        }
-    }
-
-    for (const QString& deviceId : unsupportedDeviceIds) {
-        liveUpdateIndexedDeviceIds_.remove(deviceId);
-    }
+    for(const auto& device:knownDevices_)
+        if(device.mounted&&preferences_.isDeviceEnabled(device.deviceId)&&liveUpdatesEnabledForDevice(device.deviceId))deviceIds<<device.deviceId;
 
     deviceIds.removeDuplicates();
     deviceIds.removeAll(QString{});
@@ -3061,4 +2927,19 @@ void AppController::syncLiveUpdateDevices()
     if (!daemonClient_->setLiveUpdateDevices(deviceIds)) {
         std::cerr << "GUI: failed to send live update device subscription\n";
     }
+}
+
+void AppController::performFileOperations(std::vector<FileOperationRequest> requests) {
+    if (requests.empty()) return;
+    auto* watcher = new QFutureWatcher<FileOperationResult>(this);
+    connect(watcher, &QFutureWatcher<FileOperationResult>::finished, this, [this, watcher] {
+        const auto result = watcher->result(); watcher->deleteLater();
+        for (const auto& id : result.changedDevices) markIndexDirtyForDevice(id);
+        requestRefreshAllWindows(); updateOpenPreferencesDialog(); Q_EMIT indexesChanged();
+        requestWindowStatusMessage(result.errors.isEmpty() ? QString("%1 file operation(s) completed").arg(result.completed) : result.errors.join("\n"), 10000);
+        Q_EMIT fileOperationsFinished(result.completed, result.errors);
+    });
+    watcher->setFuture(QtConcurrent::run(&indexMutationPool_, [this, requests = std::move(requests)] {
+        return FileOperations::run(*indexController_, requests);
+    }));
 }

@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+
 #include "BlockDeviceHelper.h"
+#include "AppIdentity.h"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <QFileInfo>
 #include <QHash>
 #include <QStringList>
 #include <sstream>
@@ -477,8 +482,7 @@ std::vector<BlockDevice> BlockDeviceHelper::listKnownDevices()
             if (srcResolved.string() == devNode) {
                 const QString mountPoint = QString::fromStdString(mi.mountPoint);
 
-                if (mountPoint == QStringLiteral("/run/kerythingd") ||
-                    mountPoint.startsWith(QStringLiteral("/run/kerythingd/"))) {
+                if (AppIdentity::isPrivateMount(mountPoint)) {
                     continue;
                 }
 
@@ -529,11 +533,12 @@ std::vector<BlockDevice> BlockDeviceHelper::listKnownDevices()
         const QString primaryMountPoint = pickPrimaryMountPoint(mountPoints);
 
         BlockDevice dev;
-        dev.deviceId = cand.deviceId;
+        const auto uuid = (probedUuid ? *probedUuid : cand.uuid).toLower();
+        dev.deviceId = uuid.isEmpty() ? cand.deviceId : "uuid:" + uuid;
         dev.devNode = QString::fromStdString(devNode);
         dev.fsType = fsType;
         dev.mountedFsType = mountFsTypeByMountPoint.value(primaryMountPoint);
-        dev.uuid = probedUuid ? probedUuid->toLower() : cand.uuid.toLower();
+        dev.uuid = uuid;
         dev.partuuid = cand.partuuid.toLower();
         dev.label = label.value_or(QString());
         dev.diskModel = diskModelForDevNode(devNode);
@@ -543,6 +548,48 @@ std::vector<BlockDevice> BlockDeviceHelper::listKnownDevices()
         dev.mounts = std::move(mountInfos);
 
         devicesOut.push_back(std::move(dev));
+    }
+
+    /*
+     * A filesystem UUID is not unique per block device for multi-device Btrfs
+     * and for md-RAID members, which all report the same UUID. Two entries
+     * with one deviceId make lookups pick an arbitrary member (often an
+     * unmounted one). Single-device filesystems, the normal case, keep their
+     * plain "uuid:<uuid>" id. In a shared group the mounted member (else the
+     * first devnode) keeps it, and the others get a per-device suffix from
+     * UUID_SUB, falling back to the devnode name.
+     */
+    QHash<QString, std::vector<std::size_t>> byUuidId;
+    for (std::size_t i = 0; i < devicesOut.size(); ++i) {
+        const BlockDevice& dev = devicesOut[i];
+        if (!dev.uuid.isEmpty() && dev.deviceId == QStringLiteral("uuid:") + dev.uuid) {
+            byUuidId[dev.deviceId].push_back(i);
+        }
+    }
+
+    for (auto it = byUuidId.begin(); it != byUuidId.end(); ++it) {
+        std::vector<std::size_t>& members = it.value();
+        if (members.size() < 2) {
+            continue;
+        }
+
+        std::sort(members.begin(), members.end(), [&](std::size_t a, std::size_t b) {
+            const BlockDevice& lhs = devicesOut[a];
+            const BlockDevice& rhs = devicesOut[b];
+            if (lhs.mounted != rhs.mounted) {
+                return lhs.mounted;
+            }
+            return lhs.devNode < rhs.devNode;
+        });
+
+        for (std::size_t k = 1; k < members.size(); ++k) {
+            BlockDevice& dev = devicesOut[members[k]];
+            const auto subUuid = blkidValueForDev(dev.devNode.toStdString(), "UUID_SUB");
+            const QString suffix = (subUuid && !subUuid->isEmpty())
+                ? QStringLiteral("/sub:") + subUuid->toLower()
+                : QStringLiteral("/dev:") + QFileInfo(dev.devNode).fileName();
+            dev.deviceId = it.key() + suffix;
+        }
     }
 
     return devicesOut;

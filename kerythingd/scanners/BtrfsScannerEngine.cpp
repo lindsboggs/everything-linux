@@ -1,5 +1,7 @@
+#include <QDir>
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #include "BtrfsScannerEngine.h"
 
@@ -115,6 +117,12 @@ namespace {
 
         quint64 rootId = 0;
         QString subvolPath;
+
+        // The same root is also mounted at other requested mount points (it is
+        // scanned once). Path-based exclusions are then left to the GUI, which
+        // applies them per mount point: pruning by this mount point's paths
+        // would hide entries that are visible through the others.
+        bool multipleMountPoints = false;
     };
 
     /*
@@ -129,6 +137,7 @@ namespace {
         quint64 inode = 0;
         quint64 size = 0;
         qint64 modificationTime = 0;
+        quint32 creationTime = 0;
         quint8 flags = 0;
         bool present = false;
     };
@@ -220,6 +229,7 @@ namespace {
             std::string_view name,
             quint64 size,
             qint64 modificationTime,
+            quint32 creationTime,
             quint8 flags,
             const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
             const ScannerHelper::FileRecordNamespaceChunkCallback& onFileRecordNamespaceChunk,
@@ -250,9 +260,11 @@ namespace {
             record.parentRecordIdx = 0xFFFFFFFF;
             record.size = size;
             record.modificationTime = modificationTime;
+            record.creationTime = creationTime;
             record.nameOffset = totalStringPoolLength + static_cast<uint32_t>(stringPool.size());
             record.nameLen = static_cast<quint16>(name.size());
             record.flags = flags;
+            if (!name.empty() && name.front() == '.') record.flags |= FileRecord_IsHidden;
 
             /*
              * Btrfs inode/object ids are root-local. Two subvolumes may both have
@@ -289,7 +301,10 @@ namespace {
         quint64 childRootId = 0;
         quint64 childInode = 0;
 
-        QString name;
+        // Exact on-disk name bytes. Never decoded and re-encoded: live updates
+        // match names by raw bytes, so a non-UTF-8 name must reach the index
+        // unchanged (QString::fromUtf8 would turn invalid bytes into U+FFFD).
+        QByteArray name;
         quint8 btrfsType = 0;
     };
 
@@ -305,7 +320,7 @@ namespace {
         quint64 parentInode = 0;
         quint64 childRootId = 0;
         quint64 childInode = 0;
-        QString name;
+        QByteArray name;
 
         bool operator==(const DirEntryKey& other) const noexcept
         {
@@ -576,7 +591,12 @@ namespace {
          * Kerything indexes each selected mounted root separately and later exposes
          * records only through compatible mount points.
          */
-        std::vector<MountedRoot> roots;
+        struct RankedRoot {
+            qsizetype rank = 0; // index of the matching requested mount point
+            MountedRoot root;
+        };
+
+        std::vector<RankedRoot> ranked;
         const std::vector<MountInfoEntry> mountInfo = readMountInfo();
 
         for (const MountInfoEntry& entry : mountInfo) {
@@ -587,9 +607,11 @@ namespace {
             const QString mountPoint = QString::fromStdString(entry.mountPoint);
 
             bool selected = mountPoints.isEmpty();
-            for (const QString& requestedMountPoint : mountPoints) {
-                if (sameCanonicalPath(mountPoint, requestedMountPoint)) {
+            qsizetype rank = 0;
+            for (qsizetype i = 0; i < mountPoints.size(); ++i) {
+                if (sameCanonicalPath(mountPoint, mountPoints.at(i))) {
                     selected = true;
+                    rank = i;
                     break;
                 }
             }
@@ -605,45 +627,55 @@ namespace {
                 continue;
             }
 
-            MountedRoot root;
-            root.mountPoint = mountPoint;
-            root.mountRoot = QString::fromStdString(entry.root);
-            root.mountSource = QString::fromStdString(entry.mountSource);
-            root.rootId = *rootId;
-            root.subvolPath = parseSubvolPathFromSuperOptions(entry.superOptions);
+            RankedRoot candidate;
+            candidate.rank = rank;
+            candidate.root.mountPoint = mountPoint;
+            candidate.root.mountRoot = QString::fromStdString(entry.root);
+            candidate.root.mountSource = QString::fromStdString(entry.mountSource);
+            candidate.root.rootId = *rootId;
+            candidate.root.subvolPath = parseSubvolPathFromSuperOptions(entry.superOptions);
 
-            roots.push_back(std::move(root));
+            ranked.push_back(std::move(candidate));
         }
 
+        /*
+         * Scan each root id once. Records are keyed by (rootId, objectId), so
+         * scanning a subvolume mounted at two places would emit every record
+         * twice; the GUI already exposes one root through all of its mount
+         * points. Keep the mount point the caller listed first (the primary
+         * mount comes first), then the shortest path.
+         */
         std::sort(
-            roots.begin(),
-            roots.end(),
-            [](const MountedRoot& lhs, const MountedRoot& rhs) {
-                if (lhs.rootId != rhs.rootId) {
-                    return lhs.rootId < rhs.rootId;
+            ranked.begin(),
+            ranked.end(),
+            [](const RankedRoot& lhs, const RankedRoot& rhs) {
+                if (lhs.root.rootId != rhs.root.rootId) {
+                    return lhs.root.rootId < rhs.root.rootId;
                 }
 
-                return lhs.mountPoint < rhs.mountPoint;
+                if (lhs.rank != rhs.rank) {
+                    return lhs.rank < rhs.rank;
+                }
+
+                if (lhs.root.mountPoint.size() != rhs.root.mountPoint.size()) {
+                    return lhs.root.mountPoint.size() < rhs.root.mountPoint.size();
+                }
+
+                return lhs.root.mountPoint < rhs.root.mountPoint;
             }
         );
 
-        /*
-         * Avoid scanning the exact same mounted root/mount-point pair twice if it
-         * appears duplicated in the input. Multiple different mount points for the
-         * same root id are intentionally not collapsed here because those may affect
-         * result visibility elsewhere.
-         */
-        roots.erase(
-            std::unique(
-                roots.begin(),
-                roots.end(),
-                [](const MountedRoot& lhs, const MountedRoot& rhs) {
-                    return lhs.rootId == rhs.rootId &&
-                           lhs.mountPoint == rhs.mountPoint;
-                }
-            ),
-            roots.end()
-        );
+        std::vector<MountedRoot> roots;
+        roots.reserve(ranked.size());
+
+        for (RankedRoot& candidate : ranked) {
+            if (!roots.empty() && roots.back().rootId == candidate.root.rootId) {
+                roots.back().multipleMountPoints = true;
+                continue;
+            }
+
+            roots.push_back(std::move(candidate.root));
+        }
 
         return roots;
     }
@@ -911,7 +943,12 @@ namespace {
                 info.inode = header.objectid;
                 info.size = item.size;
                 info.modificationTime = btrfsTimeToUnixSeconds(item.mtime);
+                info.creationTime = fileRecordCreationTime(btrfsTimeToUnixSeconds(item.otime));
                 info.flags = flagsFromMode(item.mode);
+                if ((item.flags & (BTRFS_INODE_IMMUTABLE | BTRFS_INODE_READONLY)) ||
+                    !(item.mode & 0222)) {
+                    info.flags |= FileRecord_IsReadOnly;
+                }
                 info.present = true;
 
                 /*
@@ -1021,12 +1058,12 @@ namespace {
                     const quint64 childObjectId = item.location.objectid;
                     const quint8 type = item.type;
 
-                    QString name = QString::fromUtf8(
+                    QByteArray name(
                         data + nameOffset,
-                        static_cast<int>(item.name_len)
+                        static_cast<qsizetype>(item.name_len)
                     );
 
-                    if (name == QStringLiteral(".") || name == QStringLiteral("..")) {
+                    if (name == QByteArrayView(".") || name == QByteArrayView("..")) {
                         continue;
                     }
 
@@ -1123,8 +1160,16 @@ namespace {
         }
     }
 
-    QString joinPath(const QString& parent, const QString& name)
+    // Display/policy text for a raw entry name (lossy for non-UTF-8 bytes; the
+    // index itself always receives DirEntry::name unchanged).
+    QString entryNameText(const QByteArray& name)
     {
+        return QString::fromUtf8(name);
+    }
+
+    QString joinPath(const QString& parent, const QByteArray& rawName)
+    {
+        const QString name = entryNameText(rawName);
         if (parent.isEmpty() || parent == QStringLiteral("/")) {
             return QStringLiteral("/") + name;
         }
@@ -1187,7 +1232,7 @@ namespace {
         if (entry.childRootId != root.mountedRoot.rootId) {
             return QStringLiteral("<mounted-subvolume-boundary rootId=%1 name=%2>")
                 .arg(entry.childRootId)
-                .arg(entry.name);
+                .arg(entryNameText(entry.name));
         }
 
         const QString parentPath = entry.parentInode == BTRFS_FIRST_FREE_OBJECTID
@@ -1399,6 +1444,107 @@ namespace {
         return candidate.mountedRoot.rootId < currentBest.mountedRoot.rootId;
     }
 
+    // Prune only backing contents below nested VFS mounts, retaining their
+    // mountpoint directory names. Use directory-only temporary indexes: building
+    // the debug indexes for every file cost far more RAM than the records.
+    void filterCoveredEntries(RootScanState& root, const std::vector<MountInfoEntry>& mounts)
+    {
+        std::unordered_map<quint64, const DirEntry*> directories;
+        std::unordered_map<quint64, std::vector<const DirEntry*>> children;
+        for (const auto& entry : root.entries) {
+            if (!isSubvolumeBoundaryEntry(entry) && isDirectoryFromBtrfsDirType(entry.btrfsType)) {
+                directories.emplace(entry.childInode, &entry);
+                children[entry.parentInode].push_back(&entry);
+            }
+        }
+        const QString mountPoint = normalizedMountPoint(root.mountedRoot.mountPoint);
+        const QString prefix = mountPoint == QStringLiteral("/") ? mountPoint : mountPoint + '/';
+        std::unordered_set<quint64> covered;
+        for (const auto& mount : mounts) {
+            const QString path = normalizedMountPoint(QString::fromStdString(mount.mountPoint));
+            if (path == mountPoint || !path.startsWith(prefix)) continue;
+            const auto components = path.mid(prefix.size()).split('/', Qt::SkipEmptyParts);
+            quint64 inode = BTRFS_FIRST_FREE_OBJECTID;
+            for (const QString& component : components) {
+                const auto it = children.find(inode);
+                if (it == children.end()) { inode = 0; break; }
+                const auto child = std::find_if(it->second.begin(), it->second.end(),
+                    [&](const DirEntry* entry) { return entry->name == component; });
+                if (child == it->second.end()) { inode = 0; break; }
+                inode = (*child)->childInode;
+            }
+            if (inode && inode != BTRFS_FIRST_FREE_OBJECTID) covered.insert(inode);
+        }
+        std::unordered_set<quint64> excluded;
+        const bool pathPruning = ScannerHelper::scanPolicy.active() && !root.mountedRoot.multipleMountPoints;
+        if (ScannerHelper::scanPolicy.active()) {
+            if (pathPruning && !ScannerHelper::scanPolicy.pathAllowed(mountPoint,mountPoint)) excluded.insert(BTRFS_FIRST_FREE_OBJECTID);
+            for (const auto &[id,dir] : directories) {
+                if (!ScannerHelper::scanPolicy.includeHidden && dir->name.startsWith('.')) { excluded.insert(id); continue; }
+                if (!pathPruning) continue;
+                QString path;
+                std::vector<const DirEntry*> trail;
+                auto cur = id;
+                while (cur != BTRFS_FIRST_FREE_OBJECTID && trail.size() < 4096) {
+                    auto it = directories.find(cur); if (it == directories.end()) break;
+                    trail.push_back(it->second); cur = it->second->parentInode;
+                }
+                path = mountPoint;
+                for (auto it = trail.rbegin(); it != trail.rend(); ++it) path = QDir(path).filePath((*it)->name);
+                if (!ScannerHelper::scanPolicy.pathAllowed(path,mountPoint)) excluded.insert(id);
+            }
+        }
+        if (covered.empty() && excluded.empty() && ScannerHelper::scanPolicy.includeHidden) return;
+
+        std::unordered_map<quint64, bool> hiddenDirectory;
+        std::vector<quint64> chain;
+        auto isCovered = [&](quint64 inode) {
+            chain.clear();
+            bool hidden = false;
+            while (true) {
+                if (excluded.contains(inode)) { hidden = true; break; }
+                if (inode == BTRFS_FIRST_FREE_OBJECTID) break;
+                if (covered.contains(inode)) { hidden = true; break; }
+                const auto cached = hiddenDirectory.find(inode);
+                if (cached != hiddenDirectory.end()) { hidden = cached->second; break; }
+                const auto dir = directories.find(inode);
+                if (dir == directories.end() || chain.size() >= 4096) break;
+                chain.push_back(inode);
+                inode = dir->second->parentInode;
+            }
+            for (quint64 id : chain) hiddenDirectory.emplace(id, hidden);
+            return hidden;
+        };
+        // Finish all pointer-based lookups before compacting root.entries.
+        std::vector<bool> keep;
+        keep.reserve(root.entries.size());
+        for (const auto& entry : root.entries) {
+            bool allowed = !isCovered(entry.parentInode) && !excluded.contains(entry.childInode) &&
+                (ScannerHelper::scanPolicy.includeHidden || !entry.name.startsWith('.'));
+            if (allowed && pathPruning &&
+                (isSubvolumeBoundaryEntry(entry) || entry.btrfsType == BTRFS_FT_SYMLINK)) {
+                std::vector<const DirEntry*> trail;
+                auto cur=entry.parentInode;
+                while (cur != BTRFS_FIRST_FREE_OBJECTID && trail.size()<4096) {
+                    auto it=directories.find(cur); if(it==directories.end())break;
+                    trail.push_back(it->second); cur=it->second->parentInode;
+                }
+                auto path=mountPoint;
+                for(auto it=trail.rbegin();it!=trail.rend();++it)path=QDir(path).filePath(entryNameText((*it)->name));
+                allowed=ScannerHelper::scanPolicy.pathAllowed(QDir(path).filePath(entryNameText(entry.name)),mountPoint);
+            }
+            keep.push_back(allowed);
+        }
+        std::size_t out = 0;
+        for (std::size_t i = 0; i < root.entries.size(); ++i) {
+            if (keep[i]) {
+                if (out != i) root.entries[out] = std::move(root.entries[i]);
+                ++out;
+            }
+        }
+        root.entries.resize(out);
+    }
+
     std::unordered_set<quint64> syntheticRootIdsToKeep(const std::vector<RootScanState>& roots)
     {
         std::unordered_set<quint64> out;
@@ -1483,9 +1629,8 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
     mountedRootIds.reserve(mountedRoots.size());
 
     /*
-     * Fast lookup used when a directory entry crosses a subvolume boundary.
-     * We only keep such boundary entries if the target root is also selected for
-     * this scan.
+     * Mounted boundary entries are projected through their selected mounted root;
+     * unmounted boundaries remain visible as parent-namespace directory stubs.
      */
     for (const MountedRoot& root : mountedRoots) {
         mountedRootIds.insert(root.rootId);
@@ -1496,14 +1641,9 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
     options.printRecords = false;
     options.printSummary = false;
 
-    /*
-     * Phase 1 policy:
-     * only cross into subvolume roots that are also mounted/selected for this scan.
-     *
-     * This avoids silently indexing hidden/unmounted subvolumes that the GUI cannot
-     * yet expand to a stable visible mount path.
-     */
-    options.skipUnmountedSubvolumeBoundaries = true;
+    // Enumerate only selected roots, but keep visible unmounted boundary names.
+    // Their contents are not scanned; the stream emits parent-namespace stubs.
+    options.skipUnmountedSubvolumeBoundaries = false;
 
     std::vector<RootScanState> rootStates;
     rootStates.reserve(mountedRoots.size());
@@ -1566,13 +1706,9 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
             return false;
         }
 
-        /*
-         * Build debug/path helper indexes while state.entries is still stable.
-         * These indexes store pointers into state.entries, so they must be rebuilt
-         * after all entries have been pushed and before the state is moved into
-         * rootStates.
-         */
-        buildEntryIndexes(state);
+        // Deduplication is complete; do not retain a second copy of all names.
+        decltype(state.seenEntries){}.swap(state.seenEntries);
+        filterCoveredEntries(state, readMountInfo());
         rootStates.push_back(std::move(state));
 
         ++rootsProcessed;
@@ -1594,8 +1730,8 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
 
     /*
      * Progress estimate: one emitted root record for the chosen mounted-root anchor,
-     * plus one record per streamable directory entry. Subvolume boundary entries are
-     * excluded because mounted child subvolumes are scanned as separate roots.
+     * plus one record per streamable directory entry. Mounted child boundaries
+     * are projected separately; unmounted boundary directory stubs are included.
      */
     const std::unordered_set<quint64> syntheticRootsToKeep =
         syntheticRootIdsToKeep(rootStates);
@@ -1611,8 +1747,8 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
         estimatedEntryCount += std::count_if(
             root.entries.begin(),
             root.entries.end(),
-            [](const DirEntry& entry) {
-                return !isSubvolumeBoundaryEntry(entry);
+            [&mountedRootIds](const DirEntry& entry) {
+                return !isSubvolumeBoundaryEntry(entry) || !mountedRootIds.contains(entry.childRootId);
             }
         );
     }
@@ -1627,14 +1763,18 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
     }
 
     quint64 recordsStreamed = 0;
+    std::unordered_map<quint64, InodeInfo> boundaryInodes;
 
     for (const RootScanState& root : rootStates) {
+        if (!root.mountedRoot.multipleMountPoints &&
+            !ScannerHelper::scanPolicy.pathAllowed(root.mountedRoot.mountPoint,root.mountedRoot.mountPoint)) continue;
         if (shouldCancel && shouldCancel()) {
             return false;
         }
 
         quint64 rootSize = 0;
         qint64 rootModificationTime = 0;
+        quint32 rootCreationTime = 0;
         quint8 rootFlags = FileRecord_IsDir;
 
         /*
@@ -1646,6 +1786,7 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
         if (rootInodeIt != root.inodes.end()) {
             rootSize = rootInodeIt->second.size;
             rootModificationTime = rootInodeIt->second.modificationTime;
+            rootCreationTime = rootInodeIt->second.creationTime;
             rootFlags = rootInodeIt->second.flags | FileRecord_IsDir;
         }
 
@@ -1665,6 +1806,7 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
                     std::string_view{},
                     rootSize,
                     rootModificationTime,
+                    rootCreationTime,
                     rootFlags,
                     onFileRecordChunk,
                     onFileRecordNamespaceChunk,
@@ -1675,39 +1817,16 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
             ++recordsStreamed;
         }
 
+        quint64 nextStubInode = std::numeric_limits<quint64>::max();
+        std::unordered_set<quint64> usedStubInodes;
         for (const DirEntry& entry : root.entries) {
             if (shouldCancel && shouldCancel()) {
                 return false;
             }
 
-            /*
-             * Do not emit Btrfs subvolume boundary entries as normal search
-             * results.
-             *
-             * A boundary entry is a directory-like name in one root whose location
-             * points to another Btrfs root/subvolume. If that child subvolume is
-             * mounted and selected, it is scanned separately and represented by its
-             * own synthetic root record with an empty name.
-             *
-             * Emitting the boundary entry itself would create fake paths such as:
-             *
-             *   /mnt/cachyos/@
-             *   /mnt/cachyos/home/@home
-             *   /mnt/cachyos/var/cache/@cache
-             *
-             * which do not exist in the mounted VFS view.
-             */
-            if (isSubvolumeBoundaryEntry(entry)) {
-#ifdef KERYTHING_ENABLE_LOGGING
-                std::cerr << "[BtrfsScannerEngine] skipping subvolume boundary record"
-                          << " parentRootId=" << entry.rootId
-                          << " childRootId=" << entry.childRootId
-                          << " parentInode=" << entry.parentInode
-                          << " childInode=" << entry.childInode
-                          << " name=" << entry.name.toStdString()
-                          << "\n";
-#endif
-                continue;
+            const bool boundaryStub = isSubvolumeBoundaryEntry(entry);
+            if (boundaryStub && mountedRootIds.contains(entry.childRootId)) {
+                continue; // Mounted root is projected at its own mount point.
             }
 
             const RootScanState* childRoot =
@@ -1721,13 +1840,53 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
                 }
             }
 
+            // Only the boundary directory's inode item is needed. Reading it
+            // from the unmounted child root does not enumerate any child contents
+            // and avoids building full path/debug indexes just to stat the stub.
+            if (boundaryStub && !inodeInfo) {
+                auto [it, inserted] = boundaryInodes.try_emplace(entry.childRootId);
+                if (inserted) {
+                    QString metadataError;
+                    const bool ok = treeSearch(
+                        fd.fd, entry.childRootId,
+                        BTRFS_FIRST_FREE_OBJECTID, BTRFS_FIRST_FREE_OBJECTID,
+                        BTRFS_INODE_ITEM_KEY, BTRFS_INODE_ITEM_KEY,
+                        [&](const btrfs_ioctl_search_header& header, const char* data) {
+                            if (header.type != BTRFS_INODE_ITEM_KEY ||
+                                header.objectid != BTRFS_FIRST_FREE_OBJECTID ||
+                                header.len < sizeof(btrfs_inode_item)) return true;
+                            const auto item = readUnaligned<btrfs_inode_item>(data);
+                            auto& info = it->second;
+                            info.inode = header.objectid;
+                            info.size = item.size;
+                            info.modificationTime = btrfsTimeToUnixSeconds(item.mtime);
+                            info.creationTime = fileRecordCreationTime(btrfsTimeToUnixSeconds(item.otime));
+                            info.flags = flagsFromMode(item.mode) | FileRecord_IsDir;
+                            if (!(item.mode & 0222) ||
+                                (item.flags & (BTRFS_INODE_READONLY | BTRFS_INODE_IMMUTABLE))) {
+                                info.flags |= FileRecord_IsReadOnly;
+                            }
+                            info.present = true;
+                            return true;
+                        }, shouldCancel, &metadataError);
+                    if (!ok) {
+                        if (shouldCancel && shouldCancel()) return false;
+                        std::cerr << "[BtrfsScannerEngine] boundary metadata unavailable rootId="
+                                  << entry.childRootId << ": " << metadataError.toStdString() << '\n';
+                    }
+                }
+                if (it->second.present) inodeInfo = &it->second;
+            }
+
             quint64 size = 0;
             qint64 modificationTime = 0;
+            quint32 creationTime = 0;
             quint8 flags = 0;
 
             if (inodeInfo) {
                 size = inodeInfo->size;
                 modificationTime = inodeInfo->modificationTime;
+                creationTime = inodeInfo->creationTime;
                 flags = inodeInfo->flags;
             }
             else {
@@ -1747,28 +1906,48 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
             }
 
             /*
-             * Store names as UTF-8 bytes in the shared string pool. QString is used
-             * while scanning for convenience, but FileRecord stores byte offsets and
-             * lengths into the pooled UTF-8 representation.
+             * Store the exact on-disk name bytes in the shared string pool, as the
+             * ext4 and generic scanners do. FileRecord stores byte offsets and
+             * lengths into the pool; live updates match these bytes verbatim.
              */
-            const QByteArray nameUtf8 = entry.name.toUtf8();
-            if (nameUtf8.isEmpty()) {
+            const QByteArray& nameBytes = entry.name;
+            if (nameBytes.isEmpty()) {
                 continue;
             }
 
             const std::string_view nameView(
-                nameUtf8.constData(),
-                static_cast<std::size_t>(nameUtf8.size())
+                nameBytes.constData(),
+                static_cast<std::size_t>(nameBytes.size())
             );
 
+            quint64 emittedInode = entry.childInode;
+            if (boundaryStub) {
+                // Same id LiveUpdateManager gives a subvolume created later.
+                // Fall back to a free countdown id only on an (unexpected) clash.
+                emittedInode = BtrfsScannerEngine::boundaryStubInode(entry.childRootId);
+                if (root.inodes.contains(emittedInode) ||
+                    !usedStubInodes.insert(emittedInode).second) {
+                    while (root.inodes.contains(nextStubInode) ||
+                           usedStubInodes.contains(nextStubInode)) {
+                        --nextStubInode;
+                    }
+                    emittedInode = nextStubInode--;
+                    usedStubInodes.insert(emittedInode);
+                }
+                flags |= FileRecord_IsDir;
+            }
             if (!stream.addRecord(
-                    entry.childRootId,
-                    entry.childInode,
+                    // A stub is visible in its parent's mounted namespace. Its
+                    // scan-local synthetic id skips all real inodes and earlier
+                    // stubs in this root. Its contents are deliberately not scanned.
+                    boundaryStub ? entry.rootId : entry.childRootId,
+                    emittedInode,
                     entry.rootId,
                     entry.parentInode,
                     nameView,
                     size,
                     modificationTime,
+                    creationTime,
                     flags,
                     onFileRecordChunk,
                     onFileRecordNamespaceChunk,

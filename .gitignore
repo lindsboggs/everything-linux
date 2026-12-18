@@ -32,3 +32,11 @@ pkg/
 
 # Packaging
 releases/
+
+# Local Arch package and makepkg build tree
+everything-linux-*.pkg.tar.zst
+src/
+
+# Local environment files
+.env
+.env.*

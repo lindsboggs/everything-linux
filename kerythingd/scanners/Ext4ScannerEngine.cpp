@@ -1,9 +1,13 @@
+#include <QDir>
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #include "Ext4ScannerEngine.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <limits>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -211,6 +215,27 @@ namespace Ext4ScannerEngine {
             return out.str();
         }
 
+        // A drive that vanished or failed a read mid-scan fails the whole scan,
+        // as in the generic scanner, so a truncated listing never replaces the
+        // saved index. Directory-corruption codes stay non-fatal: one damaged
+        // directory on a healthy drive must not block every future scan.
+        [[nodiscard]] bool isFatalExt2ReadError(errcode_t code) {
+            switch (code) {
+                case EIO:
+                case ENODEV:
+                case ENXIO:
+                case ESTALE:
+                case ENOTCONN:
+                case ENOMEM:
+                case EXT2_ET_SHORT_READ:
+                case EXT2_ET_LLSEEK_FAILED:
+                case EXT2_ET_NO_MEMORY:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         void reportError(const ScannerHelper::ErrorCallback& onError, const std::string& message) {
             if (onError) {
                 onError(QString::fromStdString(message));
@@ -219,10 +244,22 @@ namespace Ext4ScannerEngine {
             std::cerr << "[Ext4ScannerEngine] " << message << "\n";
         }
 
-        [[nodiscard]] FileStats makeFileStats(const ext2_inode& inode) {
+        [[nodiscard]] FileStats makeFileStats(const ext2_inode_large& inode, unsigned inodeSize) {
             FileStats stats{};
             stats.size = EXT2_I_SIZE(&inode);
             stats.modificationTime = inode.i_mtime;
+            const auto available = std::min<std::size_t>(inodeSize,
+                EXT2_GOOD_OLD_INODE_SIZE + inode.i_extra_isize);
+            if (ext2fs_inode_includes(available, i_crtime)) {
+                qint64 seconds = static_cast<qint32>(inode.i_crtime);
+                if (ext2fs_inode_includes(available, i_crtime_extra)) {
+                    seconds += static_cast<qint64>(inode.i_crtime_extra & EXT4_EPOCH_MASK) << 32;
+                }
+                stats.creationTime = fileRecordCreationTime(seconds);
+            }
+            if (!(inode.i_mode & 0222) || (inode.i_flags & EXT2_IMMUTABLE_FL)) {
+                stats.flags |= FileRecord_IsReadOnly;
+            }
 
             if (LINUX_S_ISDIR(inode.i_mode)) {
                 stats.flags |= FileRecord_IsDir;
@@ -510,7 +547,7 @@ namespace Ext4ScannerEngine {
             }
 
             ext2_ino_t ino = 0;
-            ext2_inode inode{};
+            ext2_inode_large inode{};
 
             uint64_t usedInodesSeen = 0;
             uint64_t lastProgressInode = 0;
@@ -525,7 +562,8 @@ namespace Ext4ScannerEngine {
             }
 
             while (true) {
-                retval = ext2fs_get_next_inode(scan, &ino, &inode);
+                inode = {};
+                retval = ext2fs_get_next_inode_full(scan, &ino, EXT2_INODE(&inode), sizeof(inode));
                 if (retval) {
                     ext2fs_close_inode_scan(scan);
                     reportError(onError, makeExt2Error("ext2fs_get_next_inode failed", retval));
@@ -554,7 +592,7 @@ namespace Ext4ScannerEngine {
 
                 ++usedInodesSeen;
 
-                const FileStats stats = makeFileStats(inode);
+                const FileStats stats = makeFileStats(inode, EXT2_INODE_SIZE(fs->super));
 
                 inodeStats.push_back(InodeStatsEntry{
                     static_cast<uint32_t>(ino),
@@ -751,11 +789,12 @@ namespace Ext4ScannerEngine {
                     ));
 
                     ext2_ino_t ino = 0;
-                    ext2_inode inode{};
+                    ext2_inode_large inode{};
                     dgrp_t lastCompletedGroup = beginGroup;
 
                     while (!sharedAbort.load(std::memory_order_relaxed)) {
-                        retval = ext2fs_get_next_inode(scan, &ino, &inode);
+                        inode = {};
+                        retval = ext2fs_get_next_inode_full(scan, &ino, EXT2_INODE(&inode), sizeof(inode));
                         if (retval) {
                             result.failed = true;
                             result.errorMessage =
@@ -811,7 +850,7 @@ namespace Ext4ScannerEngine {
 
                         ++result.usedInodesSeen;
 
-                        const FileStats stats = makeFileStats(inode);
+                        const FileStats stats = makeFileStats(inode, EXT2_INODE_SIZE(fs->super));
 
                         result.inodeStats.push_back(InodeStatsEntry{
                             static_cast<uint32_t>(ino),
@@ -1080,9 +1119,11 @@ namespace Ext4ScannerEngine {
             record.parentRecordIdx = kInvalidRecordIndex;
             record.size = stats.size;
             record.modificationTime = stats.modificationTime;
+            record.creationTime = stats.creationTime;
             record.nameOffset = stream.totalStringPoolLength + static_cast<uint32_t>(stream.stringPool.size());
             record.nameLen = static_cast<uint16_t>(name.size());
             record.flags = stats.flags;
+            if (!name.empty() && name.front() == '.') record.flags |= FileRecord_IsHidden;
 
             stream.records.push_back(record);
             stream.stringPool.insert(stream.stringPool.end(), name.begin(), name.end());
@@ -1111,6 +1152,8 @@ namespace Ext4ScannerEngine {
         uint32_t entriesSinceCancelCheck = 0;
         bool cancelled = false;
         bool failed = false;
+        IndexPolicy policy;
+        QString mount;
     };
 
     bool Ext4StreamState::flush(const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
@@ -1191,9 +1234,11 @@ namespace Ext4ScannerEngine {
         record.parentRecordIdx = kInvalidRecordIndex;
         record.size = stats.size;
         record.modificationTime = stats.modificationTime;
+        record.creationTime = stats.creationTime;
         record.nameOffset = totalStringPoolLength + static_cast<uint32_t>(stringPool.size());
         record.nameLen = static_cast<uint16_t>(name.size());
         record.flags = stats.flags;
+        if (!name.empty() && name.front() == '.') record.flags |= FileRecord_IsHidden;
 
         records.push_back(record);
         stringPool.insert(stringPool.end(), name.begin(), name.end());
@@ -1304,6 +1349,18 @@ namespace Ext4ScannerEngine {
             return 0;
         }
 
+        if (ctx->policy.active()) {
+            if (!ctx->policy.includeHidden && dirent->name[0] == '.') return 0;
+            char *relative = nullptr;
+            if (ext2fs_get_pathname(ctx->fs,dir_ino,0,&relative) || !relative) return 0;
+            QString parent = QDir(ctx->mount).filePath(QString::fromUtf8(relative).mid(1));
+            ext2fs_free_mem(&relative);
+            if (!ctx->policy.includeHidden) {
+                for (auto component : parent.split('/',Qt::SkipEmptyParts)) if (component.startsWith('.')) return 0;
+            }
+            auto full = QDir(parent).filePath(QString::fromUtf8(dirent->name,len));
+            if (!ctx->policy.pathAllowed(full,ctx->mount)) return 0;
+        }
         const std::string_view name(dirent->name, len);
 
         bool added = false;
@@ -1377,11 +1434,15 @@ namespace Ext4ScannerEngine {
         Ext4ScanCounters* profileCounters = nullptr;
 #endif
 
+        const auto scanPolicy = ScannerHelper::scanPolicy;
+        const auto scanMount = ScannerHelper::scanMount;
+        if (!scanPolicy.pathAllowed(scanMount,scanMount)) return true;
         ext2_filsys fs = nullptr;
         const std::string devicePathStd = devicePath.toStdString();
 
         errcode_t retval = 0;
         {
+
 #ifdef KERYTHING_ENABLE_LOGGING
             std::optional<ScopedAccumulatedTimer> timer;
             if (profileTimings) {
@@ -1398,7 +1459,32 @@ namespace Ext4ScannerEngine {
 
         const uint32_t totalInodes = fs->super->s_inodes_count;
         const uint32_t freeInodes  = fs->super->s_free_inodes_count;
-        const uint32_t inodesInUse = (freeInodes <= totalInodes) ? (totalInodes - freeInodes) : totalInodes;
+        const uint32_t claimedInodesInUse = (freeInodes <= totalInodes) ? (totalInodes - freeInodes) : totalInodes;
+
+        /*
+         * The superblock counts are on-disk data and only size reservations
+         * below. Bound them by what the device can physically hold (every
+         * inode occupies inode-table space) so a corrupt superblock cannot
+         * request a multi-gigabyte reserve(). Vectors still grow past this if
+         * the scan really finds more.
+         */
+        uint64_t maxInodesForDevice = std::numeric_limits<uint32_t>::max();
+        {
+            const uint64_t inodeSize = std::max<uint64_t>(EXT2_INODE_SIZE(fs->super), 128);
+            const uint64_t blockSize = std::max<uint64_t>(fs->blocksize, 1024);
+            blk64_t deviceBlocks = 0;
+            uint64_t blocks = ext2fs_blocks_count(fs->super);
+            if (ext2fs_get_device_size2(devicePathStd.c_str(), static_cast<int>(blockSize), &deviceBlocks) == 0 &&
+                deviceBlocks > 0) {
+                blocks = std::min<uint64_t>(blocks, deviceBlocks);
+            }
+            if (blocks <= std::numeric_limits<uint64_t>::max() / blockSize) {
+                maxInodesForDevice = std::min<uint64_t>(maxInodesForDevice, (blocks * blockSize) / inodeSize);
+            }
+        }
+        const uint32_t inodesInUse = static_cast<uint32_t>(
+            std::min<uint64_t>(claimedInodesInUse, maxInodesForDevice)
+        );
 
 #ifdef KERYTHING_ENABLE_LOGGING
         if (useLightTimers) {
@@ -1661,6 +1747,7 @@ namespace Ext4ScannerEngine {
                     profileTimings,
                     profileCounters
                 };
+                ctx.policy = scanPolicy; ctx.mount = scanMount;
 
                 uint64_t directoriesScanned = 0;
 
@@ -1693,6 +1780,14 @@ namespace Ext4ScannerEngine {
                             iterateTimer.emplace(profileTimings->dirIterateCalls);
                         }
 #endif
+                        if (scanPolicy.active()) {
+                            char *path = nullptr;
+                            if (ext2fs_get_pathname(fs,dirInode,0,&path) || !path) continue;
+                            auto full = QDir(scanMount).filePath(QString::fromUtf8(path).mid(1)); ext2fs_free_mem(&path);
+                            bool allowed = scanPolicy.pathAllowed(full,scanMount);
+                            if (!scanPolicy.includeHidden) for (auto part : full.split('/',Qt::SkipEmptyParts)) if (part.startsWith('.')) allowed = false;
+                            if (!allowed) continue;
+                        }
                         retval = ext2fs_dir_iterate2(fs,
                                                      dirInode,
                                                      0,
@@ -1720,8 +1815,24 @@ namespace Ext4ScannerEngine {
                         return false;
                     }
 
+                    if (retval && isFatalExt2ReadError(retval)) {
+                        reportError(onError, makeExt2Error(
+                            "Drive disappeared or returned an I/O error during ext4 directory scan; previous index retained",
+                            retval));
+                        {
+#ifdef KERYTHING_ENABLE_LOGGING
+                            std::optional<ScopedAccumulatedTimer> closeTimer;
+                            if (profileTimings) {
+                                closeTimer.emplace(profileTimings->close);
+                            }
+#endif
+                            ext2fs_close(fs);
+                        }
+                        return false;
+                    }
+
                     if (retval) {
-                        // Some directories may be unreadable/corrupt. Report it, but continue.
+                        // A corrupt directory is reported but does not fail the scan.
                         std::cerr << "[Ext4ScannerEngine] ext2fs_dir_iterate2 failed for inode="
                                   << dirInode
                                   << ": "
@@ -1803,6 +1914,7 @@ namespace Ext4ScannerEngine {
                             &globalStringPoolLength,
                             &sharedAbort
                         };
+                ctx.policy = scanPolicy; ctx.mount = scanMount;
 
                         while (!sharedAbort.load(std::memory_order_relaxed)) {
                             const std::size_t begin =
@@ -1843,6 +1955,14 @@ namespace Ext4ScannerEngine {
                                         iterateTimer.emplace(workerTiming->dirIterateCalls);
                                     }
 #endif
+                                    if (scanPolicy.active()) {
+                                        char *path = nullptr;
+                                        if (ext2fs_get_pathname(workerFs,directoryInodes[i],0,&path) || !path) continue;
+                                        auto full = QDir(scanMount).filePath(QString::fromUtf8(path).mid(1)); ext2fs_free_mem(&path);
+                                        bool allowed = scanPolicy.pathAllowed(full,scanMount);
+                                        if (!scanPolicy.includeHidden) for (auto part : full.split('/',Qt::SkipEmptyParts)) if (part.startsWith('.')) allowed = false;
+                                        if (!allowed) continue;
+                                    }
                                     iterateResult = ext2fs_dir_iterate2(workerFs,
                                                                         directoryInodes[i],
                                                                         0,
@@ -1856,8 +1976,19 @@ namespace Ext4ScannerEngine {
                                     break;
                                 }
 
+                                if (iterateResult && isFatalExt2ReadError(iterateResult)) {
+                                    {
+                                        std::lock_guard lock(progressMutex);
+                                        reportError(onError, makeExt2Error(
+                                            "Drive disappeared or returned an I/O error during ext4 directory scan; previous index retained",
+                                            iterateResult));
+                                    }
+                                    sharedAbort.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+
                                 if (iterateResult) {
-                                    // Some directories may be unreadable/corrupt. Report it, but continue.
+                                    // A corrupt directory is reported but does not fail the scan.
                                     std::lock_guard lock(progressMutex);
                                     std::cerr << "[Ext4ScannerEngine] ext2fs_dir_iterate2 failed for inode="
                                               << directoryInodes[i]

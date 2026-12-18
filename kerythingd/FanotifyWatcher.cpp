@@ -2,6 +2,8 @@
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
 
 #include "FanotifyWatcher.h"
+#include <QCoreApplication>
+#include <QVariant>
 
 #include <array>
 #include <cerrno>
@@ -18,6 +20,11 @@
 namespace {
     constexpr size_t EventBufferSize = 256 * 1024;
     constexpr std::size_t MaxPendingEvents = 4096;
+
+    // Reads per event-loop turn. A busy filesystem can refill the queue as
+    // fast as it is drained; yielding keeps IPC, timers and other watchers
+    // responsive. The remainder is picked up on the next turn.
+    constexpr int MaxReadsPerDrain = 8;
 
     QByteArray bytesToByteArray(const void* data, int size)
     {
@@ -147,7 +154,8 @@ namespace {
 
                 if (nameStart < infoEnd) {
                     if (const char* nameEnd = boundedStringEnd(nameStart, infoEnd)) {
-                        nameInfo.name = QString::fromUtf8(nameStart, nameEnd - nameStart);
+                        // Raw name bytes, kept lossless for non-UTF-8 filenames.
+                        nameInfo.name = liveUpdateNameFromBytes(nameStart, nameEnd - nameStart);
                     } else {
                         parsed.otherInfoTypes << QStringLiteral("%1_UNTERMINATED_NAME")
                             .arg(infoTypeName);
@@ -176,7 +184,7 @@ FanotifyWatcher::FanotifyWatcher(
       mountPoint_(std::move(mountPoint))
 {
     batchTimer_.setSingleShot(true);
-    batchTimer_.setInterval(500);
+    batchTimer_.setInterval(250);
 
     connect(&batchTimer_, &QTimer::timeout,
             this, &FanotifyWatcher::flushPendingEvents);
@@ -231,8 +239,7 @@ bool FanotifyWatcher::start()
     const uint64_t mask =
         FAN_CREATE |
         FAN_DELETE |
-        FAN_MOVED_FROM |
-        FAN_MOVED_TO |
+        FAN_RENAME |
         FAN_CLOSE_WRITE |
         FAN_MODIFY |
         FAN_ATTRIB |
@@ -308,23 +315,37 @@ void FanotifyWatcher::onActivated()
         notifier_->setEnabled(false);
     }
 
-    drainEvents();
+    const bool moreQueued = drainEvents();
 
-    if (notifier_ && fanotifyFd_ >= 0) {
+    if (fanotifyFd_ < 0) {
+        return;
+    }
+
+    if (moreQueued) {
+        // Leave the notifier off and come back after other events are served.
+        QTimer::singleShot(0, this, &FanotifyWatcher::onActivated);
+        return;
+    }
+
+    if (notifier_) {
         notifier_->setEnabled(true);
     }
 }
 
-void FanotifyWatcher::drainEvents()
+bool FanotifyWatcher::drainEvents()
 {
     std::array<char, EventBufferSize> buffer{};
 
-    while (fanotifyFd_ >= 0) {
+    for (int reads = 0; fanotifyFd_ >= 0; ) {
+        if (reads >= MaxReadsPerDrain) {
+            return true;
+        }
+
         ssize_t bytesRead = ::read(fanotifyFd_, buffer.data(), buffer.size());
 
         if (bytesRead < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return;
+                return false;
             }
 
             if (errno == EINTR) {
@@ -335,22 +356,40 @@ void FanotifyWatcher::drainEvents()
                 .arg(mountPoint_, QString::fromLocal8Bit(std::strerror(errno)));
 
             std::cerr << errorText.toStdString() << "\n";
-            Q_EMIT fatalError(deviceId_, errorText);
             closeFanotifyFd();
-            return;
+            Q_EMIT fatalError(deviceId_, errorText);
+            return false;
         }
 
+        ++reads;
+
         if (bytesRead == 0) {
-            return;
+            return false;
         }
 
         const auto* metadata = reinterpret_cast<const fanotify_event_metadata*>(buffer.data());
 
         while (FAN_EVENT_OK(metadata, bytesRead)) {
             captureEvent(metadata);
+
+            if (fanotifyFd_ < 0) {
+                // captureEvent() hit a fatal error; close event fds still
+                // owned by the rest of this buffer.
+                metadata = FAN_EVENT_NEXT(metadata, bytesRead);
+                while (FAN_EVENT_OK(metadata, bytesRead)) {
+                    if (metadata->fd >= 0) {
+                        ::close(metadata->fd);
+                    }
+                    metadata = FAN_EVENT_NEXT(metadata, bytesRead);
+                }
+                return false;
+            }
+
             metadata = FAN_EVENT_NEXT(metadata, bytesRead);
         }
     }
+
+    return false;
 }
 
 void FanotifyWatcher::captureEvent(const fanotify_event_metadata* metadata)
@@ -360,8 +399,11 @@ void FanotifyWatcher::captureEvent(const fanotify_event_metadata* metadata)
             .arg(mountPoint_);
 
         std::cerr << errorText.toStdString() << "\n";
-        Q_EMIT fatalError(deviceId_, errorText);
+        if (metadata->fd >= 0) {
+            ::close(metadata->fd);
+        }
         closeFanotifyFd();
+        Q_EMIT fatalError(deviceId_, errorText);
         return;
     }
 
@@ -379,6 +421,14 @@ void FanotifyWatcher::captureEvent(const fanotify_event_metadata* metadata)
             ::close(metadata->fd);
         }
 
+        return;
+    }
+
+    // Native file actions publish their own changes. Ignore our GUI's index,
+    // cache and staging IO so saving an index cannot trigger another rebuild.
+    const auto appPid=QCoreApplication::instance()->property("everythingAppPid").toInt();
+    if (metadata->pid == appPid || metadata->pid == ::getpid()) {
+        if (metadata->fd >= 0) ::close(metadata->fd);
         return;
     }
 

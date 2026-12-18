@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #ifndef KERYTHINGD_NTFSSCANNERENGINE_H
 #define KERYTHINGD_NTFSSCANNERENGINE_H
 
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <string_view>
 
@@ -96,6 +100,14 @@ namespace NtfsScannerEngine {
      * index, and cached size/dates. Note: Windows often creates multiple
      * $FILE_NAME attributes for one file (one for Win32 and one for DOS 8.3).
      */
+    struct StandardInformationAttribute {
+        uint64_t creationTime;
+        uint64_t modificationTime;
+        uint64_t mftModificationTime;
+        uint64_t accessTime;
+        uint32_t flags;
+    };
+
     struct FileNameAttribute {
         uint64_t parentDirectory; // MFT index of the parent folder (bottom 48 bits)
         uint64_t creationTime;
@@ -155,6 +167,20 @@ namespace NtfsScannerEngine {
      * Non-resident attributes (like big files or the MFT itself) are stored
      * in "Data Runs" (fragments) across the disk. This struct tracks them.
      */
+    /**
+     * One entry of an $ATTRIBUTE_LIST (type 0x20) attribute value. recordLength
+     * includes the optional UTF-16 name and padding to an 8-byte boundary.
+     */
+    struct AttributeListEntry {
+        uint32_t type;
+        uint16_t recordLength;
+        uint8_t nameLength; // characters
+        uint8_t nameOffset; // bytes from the start of this entry
+        uint64_t startVcn;
+        uint64_t baseFileReference; // MFT record holding the attribute (low 48 bits)
+        uint16_t attributeId;
+    };
+
     struct MftRun {
         uint64_t virtualClusterNumber; // Virtual Cluster Number
         uint64_t logicalClusterNumber; // Logical Cluster Number (Physical)
@@ -176,7 +202,6 @@ namespace NtfsScannerEngine {
         std::string name;
         uint64_t parent;
         uint8_t namespaceType;
-        uint64_t modTime;
         uint64_t dataSize; // Size cached in the filename attribute
     };
 
@@ -191,6 +216,9 @@ namespace NtfsScannerEngine {
         bool isDir;
         bool isSymlink;
         uint64_t modificationTime;
+        uint32_t creationTime = 0;
+        uint8_t attributes = 0;
+        bool hasStandardInformation = false;
         uint64_t mftIndex; // Used to track the record's location
     };
 
@@ -201,12 +229,23 @@ namespace NtfsScannerEngine {
         uint64_t mftIndex; // Used to track the record's location
         bool dataAttrFound;
         uint64_t sizeFromData = 0;
+        uint64_t modificationTime = 0;
+        uint32_t creationTime = 0;
+        uint8_t attributes = 0;
+        bool hasStandardInformation = false;
     };
 
     struct NtfsDatabase {
         std::vector<FileRecord> records;
         std::vector<char> stringPool;
         uint32_t totalStringPoolLength = 0;
+        // Resolve reserved-directory ancestry before streaming any child. MFT
+        // records/extension records need not be ordered parent before child.
+        struct PolicyDirectory { uint64_t parent; std::string name; uint8_t attributes; };
+        std::unordered_map<uint64_t, PolicyDirectory> policyDirectories;
+        bool metadataPass = false;
+        std::vector<std::pair<uint64_t, uint64_t>> directoryParents;
+        std::unordered_set<uint64_t> suppressedDirectories;
 
         // Map to store extension record file information, as we have to wait to process
         // these after we've finished reading the full disk so we have all details.
@@ -244,6 +283,8 @@ namespace NtfsScannerEngine {
             uint64_t parentMftIndex,
             uint64_t size,
             uint64_t mod,
+            uint32_t created,
+            uint8_t attributes,
             bool isDir,
             bool isSymlink,
             const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
@@ -334,7 +375,31 @@ namespace NtfsScannerEngine {
      * @param mftRuns A reference to a vector where the parsed MFT runs will be stored. Each run represents
      *                a mapping from a Virtual Cluster Number (VCN) to a Logical Cluster Number (LCN).
      */
-    bool parseMftRuns(char* buffer, uint32_t attrOffset, uint32_t recordSize, std::vector<MftRun>& mftRuns);
+    bool parseMftRuns(char* buffer, uint32_t attrOffset, uint32_t recordSize, std::vector<MftRun>& mftRuns,
+                      uint64_t startVcn = 0);
+
+    /**
+     * Reads exactly `size` bytes at absolute device byte offset `offset`.
+     */
+    using DeviceReader = std::function<bool(uint64_t offset, char* data, uint64_t size)>;
+
+    /**
+     * Collects every $DATA run of $MFT, in VCN order, from MFT record 0 (fixups
+     * already applied). When $MFT is fragmented beyond what record 0 can hold,
+     * record 0 carries a resident or non-resident $ATTRIBUTE_LIST (0x20) whose
+     * unnamed $DATA (0x80) entries point at extension MFT records; each of those
+     * extents is read and appended in VCN order.
+     *
+     * Strict guards: list entries and attributes must stay in bounds, extents
+     * must start at VCN 0 and be contiguous with no duplicates, every extension
+     * record must name record 0 as its base and be reachable through extents
+     * already collected (so a record can never describe its own location), and
+     * the runs must cover the $MFT data size. Any violation returns false with
+     * errorText set; a partial run list is never returned.
+     */
+    bool collectMftDataRuns(char* record0, uint32_t mftRecordSize, uint64_t bytesPerCluster,
+                            const DeviceReader& readDevice, std::vector<MftRun>& mftRuns,
+                            uint64_t& totalMftSize, std::string& errorText);
 
     /**
      * NTFS Fixups (Update Sequence Array):

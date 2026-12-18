@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #ifndef KERYTHING_MAINWINDOW_H
 #define KERYTHING_MAINWINDOW_H
 
 #include <QMainWindow>
+#include <QFuture>
+#include <atomic>
+#include <memory>
 #include <QLabel>
 #include <QLineEdit>
 #include <QTableView>
@@ -16,9 +20,12 @@
 #include <string>
 
 #include "FileModel.h"
+#include "SearchResultTableView.h"
 
 class AppController;
-class PreviewPane;
+class Preferences;
+class ResultsGrid;
+class QStackedWidget;
 class QAction;
 class QActionGroup;
 class QCloseEvent;
@@ -40,13 +47,17 @@ public:
         QString searchText;
         QSize windowSize;
         std::vector<int> columnWidths;
-        QList<int> splitterSizes;
+        QByteArray columnState;
         int sortColumn = 0;
         Qt::SortOrder sortOrder = Qt::AscendingOrder;
         bool matchCaseEnabled = false;
         bool matchWholeWordEnabled = false;
         bool regexEnabled = false;
-        bool previewPaneVisible = false;
+        bool matchPathEnabled = false;
+        bool ignoreAccentsEnabled = false;
+        QString kind;
+        bool grid = false;
+        int thumbnailSize = 128;
     };
 
     /**
@@ -57,6 +68,13 @@ public:
         std::optional<NewWindowState> initialState = std::nullopt,
         QWidget* parent = nullptr
     );
+
+    ~MainWindow() override;
+    void stopSearches();
+    void saveWindowPreferences() const;
+    // Into a caller's Preferences, so several windows share one settings flush.
+    void saveWindowPreferences(Preferences& preferences) const;
+    quint64 fullSearchRuns() const { return fullSearchRuns_; }
 
     /**
      * @brief Updates the current database and UI.
@@ -77,8 +95,12 @@ public:
     void markLiveMetadataRefreshDirty();
     void trimSortScratch();
     void showTemporaryStatus(const QString& text, int timeoutMs);
-    void setPreviewPaneVisible(bool visible);
-    void updatePreview();
+    void setGridView(bool grid);
+    void setKind(const QString& macro);
+    void saveBookmark(const QString& name);
+    void openBookmark(const QString& id);
+    void renameBookmark(const QString& id, const QString& name);
+    void deleteBookmark(const QString& id);
 
 protected:
     /**
@@ -116,9 +138,9 @@ private Q_SLOTS:
     // void onTableViewportHovered();
 
     /**
-     * @brief Triggered when the search text changes. Performs a trigram search and updates the view.
+     * @brief Starts a cancellable off-thread search when the text or sort order changes.
      */
-    void updateSearch(const QString &text);
+    void updateSearch(const QString &text, bool live = false);
 
     /**
      * @brief Shows a placeholder for the change partition logic.
@@ -134,6 +156,8 @@ private Q_SLOTS:
      * @brief Shows the About dialog using KAboutData.
      */
     void showAbout();
+    // Help > Search Syntax & Shortcuts; built on first use, never at startup.
+    void showSearchSyntaxHelp();
 
 #ifdef KERYTHING_ENABLE_MEMORY_STATS
     /**
@@ -182,14 +206,30 @@ private Q_SLOTS:
      */
     void copyFiles();
 
-    /**
-     * @brief Opens a terminal in the folder of the selected item.
-     */
-    void openTerminal();
-
 private:
     void showUnavailableSelectionStatus(qsizetype selectedCount, qsizetype mountedCount, const QString& actionText);
     void showSkippedUnmountedStatus(qsizetype attemptedCount, qsizetype completedCount, const QString& actionText);
+    // "N objects found in X ms", plus the selected count and file size when rows are selected.
+    void updateResultStatus();
+    // Full path for copying: the mounted path, or the indexed display path when offline.
+    [[nodiscard]] QString fullPathForRow(int row) const;
+    [[nodiscard]] QStringList fullPathsForRows(const QModelIndexList& rows) const;
+    void copyShellQuotedPaths();
+    void copyAllResultPaths();
+    void exportResults();
+    void searchInFolder(const QString& folderPath);
+    void addOpenWithMenu(QMenu& menu, const QString& filePath);
+    void recordSearchHistory();
+    void showSearchHistoryMenu();
+    void setIndexVisibility(bool includeHidden, bool includeSystem);
+    void syncIndexVisibilityActions();
+    // Restores a saved header state; columns the state predates (or all, for an
+    // empty/invalid state) get their default visibility.
+    void restoreColumnState(const QByteArray& state);
+    void applyDefaultColumnWidths();
+    void saveColumnState() const;
+    void ensureSortableSortColumn();
+    void promptAddBookmark();
     QString actionTextForOpenableCount(
         const QString& singularText,
         const QString& singularCountedText,
@@ -197,12 +237,17 @@ private:
         qsizetype selectedCount,
         qsizetype openableCount
     );
-    [[nodiscard]] std::vector<IndexController::RecordHandle> captureSelectedRecordHandles() const;
-    [[nodiscard]] std::optional<IndexController::RecordHandle> captureCurrentRecordHandle() const;
+    [[nodiscard]] std::vector<FileModel::RecordIdentity> captureSelectedRecordHandles() const;
+    [[nodiscard]] std::optional<FileModel::RecordIdentity> captureCurrentRecordHandle() const;
     void restoreSelectedRecordHandles(
-        const std::vector<IndexController::RecordHandle>& selectedHandles,
-        const std::optional<IndexController::RecordHandle>& currentHandle
+        const std::vector<FileModel::RecordIdentity>& selectedHandles,
+        const std::optional<FileModel::RecordIdentity>& currentHandle
     );
+    QModelIndexList contextRows_;
+    std::function<void()> updateActionStates_;
+    QModelIndexList actionRows() const { return contextRows_.isEmpty() ? tableView_->selectionModel()->selectedRows() : contextRows_; }
+    void rebuildBookmarksMenu();
+    void deleteSelected(bool permanent);
     void rebuildFilterMenu();
     void rebuildFilterDropdown();
     void setFiltersDropdownVisible(bool visible);
@@ -228,6 +273,10 @@ private:
     void rebuildIndexMenu();
     static QString refreshIndexMenuText(const IndexSummary& summary);
 
+    std::shared_ptr<std::atomic_bool> searchCancelled_;
+    std::vector<QFuture<IndexController::SearchResultPtr>> searchFutures_;
+    quint64 searchGeneration_ = 0;
+    quint64 fullSearchRuns_ = 0;
     AppController* controller_ = nullptr;
     QLineEdit *searchLine_ = nullptr;
     QComboBox* filterDropdown_ = nullptr;
@@ -235,8 +284,12 @@ private:
     QToolButton* matchCaseChip_ = nullptr;
     QToolButton* matchWholeWordChip_ = nullptr;
     QToolButton* regexChip_ = nullptr;
+    QToolButton* matchPathChip_ = nullptr;
+    QToolButton* ignoreAccentsChip_ = nullptr;
+    QToolButton* searchContentChip_ = nullptr;
+    QToolButton* kindChip_ = nullptr;
     QWidget* chipContainer_ = nullptr;
-    QTableView *tableView_ = nullptr;
+    SearchResultTableView *tableView_ = nullptr;
     FileModel *model_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     quint64 statusMessageId_ = 0;
@@ -248,10 +301,29 @@ private:
     QAction* autoRefreshLiveUpdatesAct_ = nullptr;
     QAction* saveSearchFilterAction_ = nullptr;
     QAction* showFiltersDropdownAct_ = nullptr;
+    QAction* matchPathAct_ = nullptr;
+    QAction* ignoreAccentsAct_ = nullptr;
+    QAction* searchContentAct_ = nullptr;
+    // Read once and dropped on AppController::indexesChanged (also emitted after a policy
+    // change is applied), so typing doesn't construct Preferences on every keystroke.
+    std::optional<IndexPolicy> indexPolicy_;
     QAction* matchCaseAct_ = nullptr;
     QAction* matchWholeWordAct_ = nullptr;
     QAction* regexAct_ = nullptr;
-    QAction* togglePreviewAct_ = nullptr;
+    QAction* gridAct_ = nullptr;
+    QAction* zoomInAct_ = nullptr;
+    QAction* zoomOutAct_ = nullptr;
+    QAction* resetZoomAct_ = nullptr;
+    QAction* showHiddenAct_ = nullptr;
+    QAction* showSystemAct_ = nullptr;
+    QAction* addBookmarkAct_ = nullptr;
+    QAction* organizeBookmarksAct_ = nullptr;
+    QMenu* columnsMenu_ = nullptr;
+    QMenu* bookmarksMenu_ = nullptr;
+    QString activeKind_;
+    QList<QToolButton*> kindButtons_;
+    QStackedWidget* resultsStack_ = nullptr;
+    ResultsGrid* gridView_ = nullptr;
     QAction* sortByNameAct_ = nullptr;
     QAction* sortByPathAct_ = nullptr;
     QAction* sortBySizeAct_ = nullptr;
@@ -260,18 +332,24 @@ private:
     QAction* sortDescendingAct_ = nullptr;
     QActionGroup* sortColumnActionGroup_ = nullptr;
     QActionGroup* sortOrderActionGroup_ = nullptr;
-    QSplitter* mainSplitter_ = nullptr;
-    PreviewPane* previewPane_ = nullptr;
 
     QString activeSearchFilterId_;
     QString activeSearchFilterName_;
     QString activeSearchFilter_;
     bool liveStructuralRefreshDirty_ = false;
     bool liveMetadataRefreshDirty_ = false;
+    bool matchPathEnabled_ = false;
+    bool ignoreAccentsEnabled_ = false;
     bool matchCaseEnabled_ = false;
     bool matchWholeWordEnabled_ = false;
     bool regexEnabled_ = false;
     int lastSortSection_ = 0;
+    // The last index-sortable sort indicator, restored when Extension/Type is clicked.
+    int previousSortSection_ = 0;
+    Qt::SortOrder previousSortOrder_ = Qt::AscendingOrder;
+    // Last completed search, for the status bar (resultStatusValid_ is false after an error).
+    bool resultStatusValid_ = false;
+    double lastSearchElapsedMs_ = 0.0;
 
     int hoveredRow_ = -1;
 };

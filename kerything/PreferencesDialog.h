@@ -18,6 +18,7 @@
 enum class PreferencesDialogPage;
 
 class QCheckBox;
+class QPlainTextEdit;
 class QComboBox;
 class QDialogButtonBox;
 class QLabel;
@@ -44,13 +45,15 @@ public:
     void setCurrentPage(PreferencesDialogPage page);
     void setAutoRefreshResultsForLiveUpdates(bool enabled);
     void setShowFiltersDropdown(bool enabled);
-    void setShowPreviewPane(bool enabled);
+    // Mirrors Search > Show Hidden/System Files from a search window (already saved).
+    void setIndexVisibility(bool includeHidden, bool includeSystem);
     void appendSearchFilter(const SearchFilterPreference& filter);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 Q_SIGNALS:
+    void indexPolicyApplied();
     void preferencesApplied(QList<DevicePreferenceChange> changes);
     void refreshIndexRequested(const QString& deviceId);
     void refreshStaleIndexesRequested();
@@ -60,8 +63,6 @@ Q_SIGNALS:
     void autoRefreshResultsForLiveUpdatesApplied(bool enabled);
     void searchResultHighlightingApplied(bool enabled);
     void showFiltersDropdownApplied(bool enabled);
-    void showPreviewPaneApplied(bool enabled);
-    void trayPreferencesApplied(bool showTrayIcon, bool closeToTray);
 
 private:
     enum DeviceColumn {
@@ -117,6 +118,8 @@ private:
     bool hasWindowChanges() const;
     bool hasUIChanges() const;
     bool hasGeneralChanges() const;
+    bool hasIndexPolicyChanges() const;
+    IndexPolicy editedIndexPolicy() const;
     bool validateFilters(QString* errorText = nullptr, bool focusFirstInvalid = true) const;
 
     QStringList enabledDeviceIdsFromTable() const;
@@ -160,6 +163,8 @@ private:
         const std::vector<SearchFilterPreference>& importedFilters
     );
 
+    QCheckBox *includeHidden_ = nullptr, *includeSystem_ = nullptr;
+    QPlainTextEdit *excludedFolders_ = nullptr, *systemFolders_ = nullptr;
     Preferences& preferences_;
     std::vector<BlockDevice> knownDevices_;
     std::vector<IndexSummary> indexSummaries_;
@@ -213,9 +218,6 @@ private:
     QCheckBox* carrySearchTextToNewWindowsCheckBox_ = nullptr;
     QCheckBox* carryResultSortingToNewWindowsCheckBox_ = nullptr;
     QCheckBox* carryWindowSizeAndColumnWidthsToNewWindowsCheckBox_ = nullptr;
-    QCheckBox* showTrayIconCheckBox_ = nullptr;
-    QCheckBox* closeToTrayCheckBox_ = nullptr;
-    QCheckBox* showCloseToTrayNotificationCheckBox_ = nullptr;
     QComboBox* defaultSortColumnComboBox_ = nullptr;
     QComboBox* defaultSortOrderComboBox_ = nullptr;
     QCheckBox* sortDateDescendingFirstCheckBox_ = nullptr;
@@ -223,7 +225,8 @@ private:
     QCheckBox* showInFileManagerOnPathDoubleClickCheckBox_ = nullptr;
     QCheckBox* showHighlightedSearchTermsCheckBox_ = nullptr;
     QCheckBox* showFiltersDropdownCheckBox_ = nullptr;
-    QCheckBox* showPreviewPaneCheckBox_ = nullptr;
+    QCheckBox* searchHistoryEnabledCheckBox_ = nullptr;
+    QPushButton* clearSearchHistoryButton_ = nullptr;
 
     QCheckBox* autoRefreshLiveUpdatesCheckBox_ = nullptr;
 };

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #include "ClientConnection.h"
 
@@ -10,7 +11,27 @@
 
 #include <iostream>
 #include <QDataStream>
+#include <QElapsedTimer>
 #include <QMetaObject>
+
+namespace {
+    // Backpressure for bulk scan chunks: Qt's outgoing buffer is bounded so a
+    // raw drive scan is not held in memory.
+    constexpr qint64 kMaxPendingWriteBytes = 4 * 1024 * 1024;
+
+    // A client that is slow or briefly paused keeps draining and is waited
+    // on. If it drains nothing for this long the scan fails (the connection
+    // stays up, since the daemon exits when its one client disconnects).
+    constexpr qint64 kMaxWriteStallMs = 30000;
+    constexpr int kWriteWaitSliceMs = 250;
+
+    // Other frames are small and are written without waiting. A backlog this
+    // large means the client has stopped reading altogether.
+    constexpr qint64 kMaxPendingControlBytes = 64 * 1024 * 1024;
+
+    // Requests from the GUI are small; anything larger is malformed.
+    constexpr quint32 kMaxClientPayloadSize = 16u * 1024u * 1024u;
+}
 
 ClientConnection::ClientConnection(QLocalSocket* socket, QObject* parent)
     : QObject(parent),
@@ -61,20 +82,28 @@ ClientConnection::ClientConnection(QLocalSocket* socket, QObject* parent)
                 sendScanProgress(requestId, progress);
             });
 
+    // These run on this (main) thread while the scanner thread blocks, so a
+    // failed send is reported back through the job before the scanner resumes.
     connect(scannerWorker_, &ScannerWorker::scanFileRecordChunkReady,
             this, [this](quint32 requestId, const std::vector<FileRecord>& fileRecordChunk) {
-                sendScanFileRecordChunk(requestId, fileRecordChunk);
-            });
+                if (!sendScanFileRecordChunk(requestId, fileRecordChunk)) {
+                    markScanSendFailed(requestId);
+                }
+            }, Qt::BlockingQueuedConnection);
 
     connect(scannerWorker_, &ScannerWorker::scanFileRecordNamespaceChunkReady,
             this, [this](quint32 requestId, const std::vector<FileRecordNamespace>& namespaceChunk) {
-                sendScanFileRecordNamespaceChunk(requestId, namespaceChunk);
-            });
+                if (!sendScanFileRecordNamespaceChunk(requestId, namespaceChunk)) {
+                    markScanSendFailed(requestId);
+                }
+            }, Qt::BlockingQueuedConnection);
 
     connect(scannerWorker_, &ScannerWorker::scanStringPoolChunkReady,
             this, [this](quint32 requestId, const std::vector<char>& stringPoolChunk) {
-                sendScanStringPoolChunk(requestId, stringPoolChunk);
-            });
+                if (!sendScanStringPoolChunk(requestId, stringPoolChunk)) {
+                    markScanSendFailed(requestId);
+                }
+            }, Qt::BlockingQueuedConnection);
 
     connect(scannerWorker_, &ScannerWorker::scanCompleted,
             this, [this](quint32 requestId, const QString& deviceId, const QString& devNode, const QString& fsType) {
@@ -113,15 +142,47 @@ ClientConnection::~ClientConnection()
 
 void ClientConnection::onReadyRead()
 {
-    if (shuttingDown_ || !socket_) {
+    // After a failed write the connection is being aborted (queued); bytes that
+    // are already buffered or still arriving must not be handled meanwhile.
+    if (shuttingDown_ || writeFailed_ || !socket_) {
         return;
     }
 
-    framer_.append(socket_->readAll());
+    readBuffer_.append(socket_->readAll());
 
+    // Frames are taken from a read cursor and the consumed prefix is dropped
+    // once per batch, so a burst of small frames is not quadratic.
+    qsizetype offset = 0;
     Protocol::MessageFrame frame;
-    while (framer_.tryTake(frame)) {
+    for (;;) {
+        const Protocol::FrameParseResult result =
+            Protocol::parseFrameAt(readBuffer_, offset, frame, kMaxClientPayloadSize);
+
+        if (result == Protocol::FrameParseResult::Incomplete) {
+            break;
+        }
+
+        if (result == Protocol::FrameParseResult::Malformed) {
+            std::cerr << "[ClientConnection] malformed frame from client; disconnecting\n";
+            readBuffer_.clear();
+            failConnection();
+            return;
+        }
+
         handleFrame(frame.header, frame.payload);
+
+        if (shuttingDown_ || !socket_) {
+            return;
+        }
+
+        if (writeFailed_) {
+            readBuffer_.clear();
+            return;
+        }
+    }
+
+    if (offset > 0) {
+        readBuffer_.remove(0, offset);
     }
 }
 
@@ -176,7 +237,9 @@ void ClientConnection::handleScanDevice(quint32 requestId, const QByteArray& pay
     in.setVersion(QDataStream::Qt_6_0);
 
     QString deviceId;
+    IndexPolicy policy;
     in >> deviceId;
+    if (!in.atEnd()) in >> policy.includeHidden >> policy.includeSystem >> policy.excludedFolders >> policy.systemFolders;
 
     if (in.status() != QDataStream::Ok) {
         sendError(requestId, QStringLiteral("malformed ScanDevice payload"));
@@ -193,6 +256,7 @@ void ClientConnection::handleScanDevice(quint32 requestId, const QByteArray& pay
     }
 
     auto job = std::make_shared<ScanJob>();
+    job->policy = policy;
     job->requestId = requestId;
     job->deviceId = device->deviceId;
     job->devNode = device->devNode;
@@ -328,7 +392,8 @@ bool ClientConnection::sendScanFileRecordNamespaceChunk(
     return sendFrame(
         Protocol::MessageType::ScanIndexResultFileRecordNamespaceChunk,
         requestId,
-        payload
+        payload,
+        activeJobs_.value(requestId).get()
     );
 }
 
@@ -351,12 +416,18 @@ bool ClientConnection::sendScanFileRecordChunk(quint32 requestId, const std::vec
             << rec.parentRecordIdx
             << rec.size
             << rec.modificationTime
+            << rec.creationTime
             << rec.nameOffset
             << rec.nameLen
             << rec.flags;
     }
 
-    return sendFrame(Protocol::MessageType::ScanIndexResultFileRecordChunk, requestId, payload);
+    return sendFrame(
+        Protocol::MessageType::ScanIndexResultFileRecordChunk,
+        requestId,
+        payload,
+        activeJobs_.value(requestId).get()
+    );
 }
 
 bool ClientConnection::sendScanStringPoolChunk(quint32 requestId, const std::vector<char>& stringPoolChunk)
@@ -372,7 +443,12 @@ bool ClientConnection::sendScanStringPoolChunk(quint32 requestId, const std::vec
 
     out.writeRawData(stringPoolChunk.data(), stringPoolChunk.size());
 
-    return sendFrame(Protocol::MessageType::ScanIndexResultStringPoolChunk, requestId, payload);
+    return sendFrame(
+        Protocol::MessageType::ScanIndexResultStringPoolChunk,
+        requestId,
+        payload,
+        activeJobs_.value(requestId).get()
+    );
 }
 
 void ClientConnection::sendScanCompleted(
@@ -464,21 +540,116 @@ void ClientConnection::sendError(quint32 requestId, const QString& errorText)
     sendFrame(Protocol::MessageType::Error, requestId, payload);
 }
 
-bool ClientConnection::sendFrame(const Protocol::MessageType type, const quint32 requestId, const QByteArray& payload) const
+bool ClientConnection::sendFrame(
+    const Protocol::MessageType type,
+    const quint32 requestId,
+    const QByteArray& payload,
+    const ScanJob* job)
 {
-    if (shuttingDown_ || !socket_) {
+    if (shuttingDown_ || writeFailed_ || !socket_) {
         return false;
+    }
+
+    if (socket_->state() != QLocalSocket::ConnectedState) {
+        return false;
+    }
+
+    qint64 pending = socket_->bytesToWrite();
+
+    if (!job) {
+        if (pending > kMaxPendingControlBytes) {
+            std::cerr << "[ClientConnection] client is not reading ("
+                      << pending
+                      << " bytes queued); disconnecting\n";
+            failConnection();
+            return false;
+        }
+    }
+    else if (pending > kMaxPendingWriteBytes) {
+        // Bulk scan data: wait while the client is connected and draining.
+        // Give up on cancellation, on disconnect, or when it stops reading.
+        QElapsedTimer stall;
+        stall.start();
+
+        while (pending > kMaxPendingWriteBytes) {
+            if (job->cancelled.load(std::memory_order_relaxed)) {
+                return false;
+            }
+
+            socket_->waitForBytesWritten(kWriteWaitSliceMs);
+
+            // waitForBytesWritten() can deliver disconnected() synchronously.
+            if (shuttingDown_ || writeFailed_ || !socket_) {
+                return false;
+            }
+
+            if (socket_->state() != QLocalSocket::ConnectedState) {
+                std::cerr << "[ClientConnection] client disconnected while sending scan data\n";
+                failConnection();
+                return false;
+            }
+
+            const qint64 nowPending = socket_->bytesToWrite();
+            if (nowPending < pending) {
+                stall.restart();
+            } else if (stall.elapsed() > kMaxWriteStallMs) {
+                // Nothing of this frame was written, so the stream is intact
+                // and the scan's Error frame can still follow.
+                std::cerr << "[ClientConnection] client read no scan data for "
+                          << kMaxWriteStallMs
+                          << " ms; failing scan request "
+                          << requestId
+                          << "\n";
+                return false;
+            }
+
+            pending = nowPending;
+        }
     }
 
     const QByteArray bytes = encodeFrame(type, requestId, payload);
     const qint64 written = socket_->write(bytes);
 
     if (written != bytes.size()) {
+        // A short write leaves the stream mid-frame, so nothing after it can
+        // be framed correctly by the client.
+        std::cerr << "[ClientConnection] socket write failed: "
+                  << socket_->errorString().toStdString()
+                  << "\n";
+        failConnection();
         return false;
     }
 
     socket_->flush();
     return true;
+}
+
+void ClientConnection::failConnection()
+{
+    if (writeFailed_) {
+        return;
+    }
+
+    writeFailed_ = true;
+
+    // Abort from the event loop rather than here: sendFrame() is reached from
+    // Server broadcasts and blocking scanner slots, and disconnected() would
+    // otherwise re-enter them.
+    if (socket_) {
+        QMetaObject::invokeMethod(socket_.data(), [socket = socket_]() {
+            if (socket) {
+                socket->abort();
+            }
+        }, Qt::QueuedConnection);
+    }
+}
+
+void ClientConnection::markScanSendFailed(quint32 requestId)
+{
+    const std::shared_ptr<ScanJob> job = activeJobs_.value(requestId);
+    if (job && !job->cancelled.load(std::memory_order_relaxed)) {
+        job->sendFailed.store(true, std::memory_order_relaxed);
+    }
 }
 
 QByteArray ClientConnection::encodeFrame(Protocol::MessageType type,

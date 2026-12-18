@@ -7,7 +7,7 @@
 #include <QString>
 #include <QStringList>
 
-#pragma pack(push, 1)
+#include <vector>
 
 struct BlockDeviceMountInfo {
     QString mountPoint;
@@ -31,7 +31,5 @@ struct BlockDevice {
     QString primaryMountPoint;
     std::vector<BlockDeviceMountInfo> mounts;
 };
-
-#pragma pack(pop)
 
 #endif // KERYTHING_BLOCKDEVICE_H

@@ -1,620 +1,1689 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
-
+// Copyright (C) 2026 Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 #include "IndexController.h"
-
-#include <algorithm>
-#include <iostream>
-#include <shared_mutex>
-#include <mutex>
-#include <cctype>
+#include "SearchResultColumns.h"
+#include "IndexPolicy.h"
+#include <map>
+#include <array>
+#include <bit>
 #include <charconv>
-#include <limits>
-#include <numeric>
-#include <utility>
+#include <cmath>
+#include <cstring>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+#include <QDate>
+#include <QFile>
+#include <QDir>
+#include <span>
+#include <QTextStream>
+#include <QProcess>
+#include <QStandardPaths>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
-
+#include <numeric>
+#include <queue>
+#include <re2/re2.h>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_invoke.h>
+#include <tbb/parallel_sort.h>
+#include <tbb/task_arena.h>
+#include <tbb/task_group.h>
+#include <thread>
+#include <tuple>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
 
-#include <QDate>
-#include <QDateTime>
-#include <QFile>
-#include <QHash>
-#include <QIODevice>
-#include <QSet>
-#include <QTextStream>
+namespace {
+using IC = IndexController;
+constexpr uint32_t NoParent = 0xffffffff, RecordMask = 0x00ffffff;
+constexpr uint8_t RootFlag = 0x80, InvalidFlag = 0x40, AnchorFlag = 0x20;
+// Brent cycle detection for parent-pointer walks: O(1) memory and bounded by
+// the record count, so a corrupt or racing parent cycle cannot hang a walk.
+class ParentWalkGuard {
+    uint32_t tortoise_;
+    std::size_t power_ = 1, lambda_ = 0, steps_ = 0, limit_;
 
-#include <re2/re2.h>
-#include <re2/stringpiece.h>
+  public:
+    ParentWalkGuard(uint32_t start, std::size_t records) : tortoise_(start), limit_(records + 1) {}
+    // False once the walk revisits a row or takes more steps than there are rows.
+    bool advance(uint32_t next) {
+        if (++steps_ > limit_ || next == tortoise_)
+            return false;
+        if (++lambda_ == power_) {
+            tortoise_ = next;
+            power_ <<= 1;
+            lambda_ = 0;
+        }
+        return true;
+    }
+};
+bool nativeDosFilesystem(const QString &fsType) {
+    const auto fs = fsType.toLower();
+    return fs == "ntfs" || fs == "ntfs3" || fs == "vfat" || fs == "fat" || fs == "msdos";
+}
+// Prepare roots once for a publication/batch, rather than cleaning every root
+// for every directory. The scanner's IndexPolicy remains wire-compatible.
+//
+// Visibility is a mask of mount points on which a row is hidden. With one
+// mount point (or more than MaxMaskMounts) the mask is a single bit with the
+// historical "visible through any mount" meaning. With 2..MaxMaskMounts mount
+// points each bit is one mount point, so excluding /srv/a hides rows there
+// while a bind mount at /mnt/a stays visible. Bits of mount points that do not
+// expose a row are set; FallbackBit stands for "exposed by no mount point".
+// Offline devices are evaluated against their last-known mount geometry.
+class PreparedVisibilityPolicy {
+  public:
+    using Mask = uint64_t;
+    static constexpr int MaxMaskMounts = 63;
+    static constexpr Mask FallbackBit = 1ull << 63;
 
-#include <chrono>
+  private:
+    struct Root {
+        QString path, prefix;
+        explicit Root(const QString &entry) : path(QDir::cleanPath(entry)),
+            prefix(path == "/" ? path : path + '/') {}
+    };
+    using Roots = std::vector<Root>;
+    quint8 excludedAttributes_ = 0;
+    Qt::CaseSensitivity sensitivity_;
+    std::vector<Roots> mountedRoots_;
+    Roots fallbackRoots_;
+    int mountCount_ = 0;
+    bool perMount_ = false;
+    Mask mountBits_ = 0;
+    std::vector<Mask> namespaceExposure_;
 
-#include "SearchResultColumns.h"
+    bool pathAllowed(const QString &path, const Roots &roots) const {
+        for (const auto &root : roots) {
+            if (path.size() < root.path.size()) continue;
+            if (path.compare(root.path, sensitivity_) == 0 || path.startsWith(root.prefix, sensitivity_))
+                return false;
+        }
+        return true;
+    }
+    bool directlyAllowedAny(const IC::DeviceIndex &d, uint32_t row) const {
+        bool allowed = false, exposed = false;
+        std::optional<std::string> relative;
+        auto check = [&](int mount, const Roots &roots) {
+            if (allowed) return;
+            // No relevant roots on this mount: avoid even constructing the path.
+            if (roots.empty()) { allowed = true; return; }
+            if (!relative) relative = d.getFullPath(row);
+            allowed = pathAllowed(d.policyMountedPath(mount, *relative), roots);
+        };
+        d.forEachPolicyMountPointForRecord(row, [&](int mount) {
+            exposed = true;
+            if (std::size_t(mount) < mountedRoots_.size()) check(mount, mountedRoots_[mount]);
+        });
+        if (!exposed) check(IC::RecordHandle::NoMountPoint, fallbackRoots_);
+        return allowed;
+    }
+
+  public:
+    PreparedVisibilityPolicy(const IC::DeviceIndex &d, const IndexPolicy &policy) {
+        const bool native = nativeDosFilesystem(d.fsType);
+        sensitivity_ = native ? Qt::CaseInsensitive : Qt::CaseSensitive;
+        if (!policy.includeHidden) excludedAttributes_ |= FileRecord_IsHidden;
+        if (!policy.includeSystem) excludedAttributes_ |= FileRecord_IsSystem;
+        Roots common;
+        QStringList relativeSystem;
+        for (const auto &entry : policy.excludedFolders)
+            if (!entry.isEmpty()) common.emplace_back(entry);
+        if (!policy.includeSystem)
+            for (const auto &entry : policy.systemFolders) {
+                if (entry.isEmpty()) continue;
+                if (QDir::isAbsolutePath(entry)) {
+                    if (!native) common.emplace_back(entry);
+                } else if (native) relativeSystem.push_back(entry);
+            }
+        auto forMount = [&](const QString &mount) {
+            auto roots = common;
+            for (const auto &entry : relativeSystem)
+                roots.emplace_back(QDir(mount).filePath(entry));
+            return roots;
+        };
+        const auto &points = d.policyMountPoints();
+        for (const auto &mount : points) mountedRoots_.push_back(forMount(mount));
+        fallbackRoots_ = forMount(d.policyPrimaryMountPoint());
+        mountCount_ = std::min<int>(points.size(), 255);
+        perMount_ = mountCount_ >= 2 && mountCount_ <= MaxMaskMounts;
+        if (!perMount_) return;
+        mountBits_ = (1ull << mountCount_) - 1;
+        // Exposure depends only on a record's namespace: precompute it.
+        const auto &infos = d.policyMounts();
+        std::vector<int> info(mountCount_, -1);
+        for (int m = 0; m < mountCount_; ++m)
+            for (std::size_t j = 0; j < infos.size(); ++j)
+                if (infos[j].mountPoint == points[m]) { info[m] = int(j); break; }
+        namespaceExposure_.assign(std::max<std::size_t>(1, d.indexedFsNamespaces.size()), 0);
+        for (std::size_t ns = 0; ns < namespaceExposure_.size(); ++ns)
+            for (int m = 0; m < mountCount_; ++m) {
+                const bool exposes = !d.usesNamespaceAwareMountExpansion() ||
+                    (info[m] >= 0 && infos[info[m]].btrfsRootId && ns < d.indexedFsNamespaces.size() &&
+                     infos[info[m]].btrfsRootId == d.indexedFsNamespaces[ns]);
+                if (exposes) namespaceExposure_[ns] |= 1ull << m;
+            }
+    }
+    bool perMount() const { return perMount_; }
+    int mountCount() const { return mountCount_; }
+    Mask full() const { return perMount_ ? (mountBits_ | FallbackBit) : 1; }
+    Mask exposed(const IC::DeviceIndex &d, uint32_t row) const {
+        if (!perMount_) return 1;
+        const auto ns = d.fileRecords.namespaceIndexAt(row);
+        const Mask m = ns < namespaceExposure_.size() ? namespaceExposure_[ns] : mountBits_;
+        return m ? m : FallbackBit;
+    }
+    bool attributesAllowed(quint8 flags) const { return !(flags & excludedAttributes_); }
+    // Mounts on which this row's own attributes or path exclude it. A
+    // filesystem root's attributes affect its row, not its descendants.
+    Mask directHidden(const IC::DeviceIndex &d, uint32_t row) const {
+        const auto flags = (*d.fileRecords.values)[row].flags;
+        if (!(flags & RootFlag) && !attributesAllowed(flags)) return full();
+        if (!(flags & (FileRecord_IsDir | FileRecord_IsSymlink | AnchorFlag))) return 0;
+        if (!perMount_) return directlyAllowedAny(d, row) ? 0 : 1;
+        Mask hidden = 0;
+        std::optional<std::string> relative;
+        auto check = [&](const Roots &roots, int mount, Mask bit) {
+            if (roots.empty()) return;
+            if (!relative) relative = d.getFullPath(row);
+            if (!pathAllowed(d.policyMountedPath(mount, *relative), roots)) hidden |= bit;
+        };
+        for (int m = 0; m < mountCount_; ++m) check(mountedRoots_[m], m, 1ull << m);
+        check(fallbackRoots_, IC::RecordHandle::NoMountPoint, FallbackBit);
+        return hidden;
+    }
+    // The mask a row passes to its children, given what it inherited.
+    Mask childrenMask(const IC::DeviceIndex &d, uint32_t row, Mask inherited) const {
+        if (((*d.fileRecords.values)[row].flags & InvalidFlag) || d.isDeletedRecord(row)) return full();
+        return (inherited | directHidden(d, row) | ~exposed(d, row)) & full();
+    }
+    // A child inherits only through mount points that expose its parent.
+    Mask inheritedFrom(const IC::DeviceIndex &d, uint32_t parent, Mask parentChildren) const {
+        return parentChildren & exposed(d, parent);
+    }
+    Mask rowMask(const IC::DeviceIndex &d, uint32_t row, Mask children) const {
+        const auto flags = (*d.fileRecords.values)[row].flags;
+        return (flags & RootFlag) && !attributesAllowed(flags) ? full() : children;
+    }
+    bool recordHidden(const IC::DeviceIndex &d, uint32_t row, Mask mask) const {
+        const auto e = exposed(d, row);
+        return (mask & e) == e;
+    }
+    // Visible on some exposing mount points but hidden on others.
+    bool partial(const IC::DeviceIndex &d, uint32_t row, Mask mask) const {
+        if (!perMount_) return false;
+        const auto e = exposed(d, row) & mountBits_;
+        return (mask & e) && (mask & e) != e;
+    }
+    // Reconstruct the row mask of a published index from its stored bits.
+    Mask storedRowMask(const IC::DeviceIndex &d, uint32_t row) const {
+        if (!perMount_) return d.isHiddenRecord(row) ? 1 : 0;
+        if (d.isHiddenRecord(row)) return full();
+        const auto e = exposed(d, row);
+        Mask mask = full() & ~e;
+        for (int m = 0; m < mountCount_ && std::size_t(m) < d.mountHiddenBits.size(); ++m) {
+            const auto &bits = d.mountHiddenBits[m];
+            if ((e >> m & 1) && row / 64 < bits.size() && (bits[row / 64] >> (row % 64) & 1)) mask |= 1ull << m;
+        }
+        return mask;
+    }
+    // The mask a published row passed to its children.
+    Mask storedChildrenMask(const IC::DeviceIndex &d, uint32_t row) const {
+        const auto flags = (*d.fileRecords.values)[row].flags;
+        if ((flags & InvalidFlag) || d.isDeletedRecord(row)) return full();
+        if ((flags & RootFlag) && !attributesAllowed(flags)) return childrenMask(d, row, 0);
+        return storedRowMask(d, row);
+    }
+    // Whether any exclusion root lies at or below this row's path on some mount.
+    // If none does, renaming/moving the row cannot change descendants' visibility.
+    bool rulesWithin(const IC::DeviceIndex &d, uint32_t row) const {
+        if (row >= d.fileRecords.size()) return false;
+        const auto relative = d.getFullPath(row);
+        if (relative.empty()) return true; // unknown path: stay conservative
+        auto test = [&](const Roots &roots, int mount) {
+            if (roots.empty()) return false;
+            const auto path = d.policyMountedPath(mount, relative);
+            const auto prefix = path == "/" ? path : path + '/';
+            for (const auto &root : roots)
+                if (root.path.compare(path, sensitivity_) == 0 || root.path.startsWith(prefix, sensitivity_))
+                    return true;
+            return false;
+        };
+        for (std::size_t m = 0; m < mountedRoots_.size(); ++m)
+            if (test(mountedRoots_[m], int(m))) return true;
+        return test(fallbackRoots_, IC::RecordHandle::NoMountPoint);
+    }
+};
+// Visibility bits use the same shared-page representation as records. Compare
+// only changed pages; ordinary metadata batches retain the entire bitset pointer.
+template <class Fn>
+bool forEachChangedBit(const IndexPages<uint64_t> *oldBits, const IndexPages<uint64_t> *newBits, Fn &fn) {
+    if (oldBits == newBits) return true;
+    static const IndexPages<uint64_t> empty;
+    const auto &oldPages = (oldBits ? *oldBits : empty).pages();
+    const auto &newPages = (newBits ? *newBits : empty).pages();
+    size_t firstWord = 0;
+    for (size_t p = 0; p < std::max(oldPages.size(), newPages.size()); ++p) {
+        const auto *old = p < oldPages.size() ? oldPages[p].get() : nullptr;
+        const auto *now = p < newPages.size() ? newPages[p].get() : nullptr;
+        const auto words = std::max(old ? old->size() : 0, now ? now->size() : 0);
+        if (old != now)
+            for (size_t w = 0; w < words; ++w) {
+                auto bits = (old && w < old->size() ? (*old)[w] : 0) ^
+                            (now && w < now->size() ? (*now)[w] : 0);
+                while (bits) {
+                    if (!fn(uint32_t((firstWord + w) * 64 + std::countr_zero(bits)))) return false;
+                    bits &= bits - 1;
+                }
+            }
+        firstWord += words;
+    }
+    return true;
+}
+// Rows whose record-level or per-mount visibility differs. A missing
+// per-mount bitset means "same as the record-level bits". May repeat rows.
+template <class Fn>
+bool forEachChangedVisibilityRow(const IC::DeviceIndex &a, const IC::DeviceIndex &b, Fn fn) {
+    if (!forEachChangedBit(a.hiddenRecordBits.values.get(), b.hiddenRecordBits.values.get(), fn)) return false;
+    for (size_t m = 0; m < std::max(a.mountHiddenBits.size(), b.mountHiddenBits.size()); ++m) {
+        const auto *x = (m < a.mountHiddenBits.size() ? a.mountHiddenBits[m] : a.hiddenRecordBits).values.get();
+        const auto *y = (m < b.mountHiddenBits.size() ? b.mountHiddenBits[m] : b.hiddenRecordBits).values.get();
+        if (!forEachChangedBit(x, y, fn)) return false;
+    }
+    return true;
+}
+bool samePolicyVisibility(const IC::DeviceIndex &a, const IC::DeviceIndex &b) {
+    return forEachChangedVisibilityRow(a, b, [](uint32_t) { return false; });
+}
+unsigned char lower(unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; }
+std::string folded(std::string_view s) {
+    std::string out(s);
+    for (char &c : out)
+        c = char(lower((unsigned char)c));
+    return out;
+}
+int compareNames(std::string_view a, std::string_view b) {
+    auto n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        auto x = lower(a[i]), y = lower(b[i]);
+        if (x != y)
+            return x < y ? -1 : 1;
+    }
+    return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;
+}
+bool word(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+struct TextMatchOptions {
+    bool matchCase,matchWholeWord;
+    TextMatchOptions(bool sensitive,bool whole):matchCase(sensitive),matchWholeWord(whole) {}
+    TextMatchOptions(const IC::SearchOptions &o):matchCase(o.matchCase),matchWholeWord(o.matchWholeWord) {}
+};
+bool textMatch(std::string_view name, const std::string &term, const TextMatchOptions &options) {
+    if (term.empty())
+        return true;
+    if (options.matchWholeWord && std::any_of(name.begin(),name.end(),[](unsigned char c){return c>=128;})) {
+        auto subject=QString::fromUtf8(name.data(),name.size()), needle=QString::fromStdString(term);
+        auto sensitivity=options.matchCase?Qt::CaseSensitive:Qt::CaseInsensitive;
+        qsizetype pos=0;
+        auto isWord=[](QChar c){return c.isLetterOrNumber()||c=='_';};
+        while((pos=subject.indexOf(needle,pos,sensitivity))>=0) {
+            auto end=pos+needle.size();
+            if((pos==0||!isWord(subject[pos-1]))&&(end==subject.size()||!isWord(subject[end])))return true;
+            ++pos;
+        }
+        return false;
+    }
+#if defined(__SSE2__)
+    if (term.size() == 1 && !options.matchWholeWord) {
+        auto needle = static_cast<unsigned char>(term[0]);
+        bool fold = !options.matchCase && lower(needle) >= 'a' && lower(needle) <= 'z';
+        if (fold)
+            needle = lower(needle);
+        auto target = _mm_set1_epi8(char(needle));
+        auto mask = _mm_set1_epi8(0x20);
+        std::size_t pos = 0;
+        for (; pos + 16 <= name.size(); pos += 16) {
+            auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i *>(name.data() + pos));
+            if (fold)
+                bytes = _mm_or_si128(bytes, mask);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(bytes, target)))
+                return true;
+        }
+        for (; pos < name.size(); ++pos)
+            if ((fold ? lower(name[pos]) : static_cast<unsigned char>(name[pos])) == needle)
+                return true;
+        return false;
+    }
+#endif
+    for (std::size_t start = 0; start <= name.size();) {
+        const char *hit = options.matchCase
+                              ? static_cast<const char *>(::memmem(name.data() + start, name.size() - start,
+                                                                   term.data(), term.size()))
+                              : ::strcasestr(name.data() + start, term.c_str());
+        if (!hit)
+            return false;
+        auto pos = std::size_t(hit - name.data());
+        if (pos + term.size() > name.size())
+            return false;
+        if (!options.matchWholeWord || ((!pos || !word(name[pos - 1])) &&
+                                        (pos + term.size() == name.size() || !word(name[pos + term.size()]))))
+            return true;
+        start = pos + 1;
+    }
+    return false;
+}
+// Large query buffers bypass libc's adaptive mmap threshold. Releasing a
+// result/cache releases its pages, rather than retaining tens of MB per arena.
+template <class T> std::shared_ptr<T[]> queryArray(std::size_t n) {
+    if (!n)
+        return std::shared_ptr<T[]>(new T[0]);
+    auto bytes = n * sizeof(T);
+    auto memory = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED)
+        throw std::bad_alloc();
+#ifdef MADV_HUGEPAGE
+    ::madvise(memory, bytes, MADV_HUGEPAGE);
+#endif
+    return std::shared_ptr<T[]>(static_cast<T *>(memory), [bytes](T *p) { ::munmap(p, bytes); });
+}
+template <class T> struct QueryArray {
+    std::shared_ptr<T[]> memory;
+    std::size_t count;
+    explicit QueryArray(std::size_t n, T value = T{}) : memory(queryArray<T>(n)), count(n) {
+        if (value != T{})
+            std::fill(memory.get(), memory.get() + n, value);
+    }
+    T &operator[](std::size_t i) { return memory[i]; }
+    const T &operator[](std::size_t i) const { return memory[i]; }
+};
+struct NameTerm {
+    std::string text;
+    bool fold, whole, foldFirst;
+    unsigned char first;
+#if defined(__SSE2__)
+    __m128i target;
+#endif
+    NameTerm(const std::string &t, const IC::SearchOptions &o)
+        : text(t), fold(!o.matchCase), whole(o.matchWholeWord),
+          first(t.empty() ? 0 : static_cast<unsigned char>(t[0])) {
+        foldFirst = fold && lower(first) >= 'a' && lower(first) <= 'z';
+        if (foldFirst)
+            first = lower(first);
+#if defined(__SSE2__)
+        target = _mm_set1_epi8(char(first));
+#endif
+    }
+    [[gnu::always_inline]] bool matches(std::string_view name) const {
+        if (text.empty())
+            return true;
+        if (name.size() < text.size())
+            return false;
+        if (whole)
+            return textMatch(name, text, {!fold, true});
+        auto verify = [&](std::size_t pos) {
+            if (pos + text.size() > name.size())
+                return false;
+            for (std::size_t j = 1; j < text.size(); ++j)
+                if ((fold ? lower(name[pos + j]) : static_cast<unsigned char>(name[pos + j])) !=
+                    static_cast<unsigned char>(text[j]))
+                    return false;
+            return true;
+        };
+#if defined(__SSE2__)
+        auto check = [&](__m128i bytes, std::size_t pos, unsigned valid) {
+            if (foldFirst)
+                bytes = _mm_or_si128(bytes, _mm_set1_epi8(0x20));
+            unsigned bits = unsigned(_mm_movemask_epi8(_mm_cmpeq_epi8(bytes, target))) & valid;
+            while (bits) {
+                auto bit = std::countr_zero(bits);
+                if (verify(pos + bit))
+                    return true;
+                bits &= bits - 1;
+            }
+            return false;
+        };
+        std::size_t pos = 0;
+        for (; pos + 16 <= name.size(); pos += 16)
+            if (check(_mm_loadu_si128(reinterpret_cast<const __m128i *>(name.data() + pos)), pos, 0xffff))
+                return true;
+        if (name.size() >= 16) {
+            if (pos < name.size())
+                return check(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i *>(name.data() + name.size() - 16)),
+                    name.size() - 16, 0xffff);
+            return false;
+        }
+        if (name.size() >= 8) {
+            if (check(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(name.data())), 0, 0xff))
+                return true;
+            if (name.size() > 8)
+                return check(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i *>(name.data() + name.size() - 8)),
+                    name.size() - 8, 0xff);
+            return false;
+        }
+#endif
+        for (std::size_t i = 0; i + text.size() <= name.size(); ++i)
+            if ((foldFirst ? lower(name[i]) : static_cast<unsigned char>(name[i])) == first && verify(i))
+                return true;
+        return false;
+    }
+};
+tbb::task_arena &searchArena() {
+    static tbb::task_arena arena(std::max(1, std::min(16, int(std::thread::hardware_concurrency()))));
+    return arena;
+}
+} // namespace
+struct IndexController::Staging {
+    std::mutex mutex;
+    std::shared_ptr<DeviceIndex> device = std::make_shared<DeviceIndex>();
+    std::shared_ptr<const DeviceIndex> previous;
+    std::vector<FileRecord> records;
+    std::vector<FileRecordNamespace> namespaces;
+    std::vector<char> names;
+    // Raw scans stay in RAM. No cache files, mmap writeback or SSD staging.
+    QString error;
+    bool built = false;
+};
+struct IndexController::SearchWorld {
+    IndexPolicy policy;
+    std::vector<std::shared_ptr<const DeviceIndex>> devices;
+    std::vector<uint32_t> offsets;
+    std::array<std::shared_ptr<const IndexSequence<uint32_t>>, 3> orders;
+    const DeviceIndex *decode(uint32_t key, uint32_t &row) const {
+        auto record = key & RecordMask;
+        auto p = std::upper_bound(offsets.begin(), offsets.end(), record);
+        if (p == offsets.begin())
+            return nullptr;
+        auto i = std::size_t(p - offsets.begin() - 1);
+        if (i >= devices.size())
+            return nullptr;
+        row = record - offsets[i];
+        return devices[i].get();
+    }
+    RecordHandle handle(uint32_t key) const {
+        uint32_t r = 0;
+        auto d = decode(key, r);
+        if (!d)
+            return {};
+        return {r, uint16_t(d->indexId), uint32_t(d->generation), uint8_t(key >> 24)};
+    }
+};
+IndexController::IndexController(QObject *parent) : QObject(parent), world_(buildWorld({})) {}
+void IndexController::updatePolicyVisibility(DeviceIndex &d, const IndexPolicy &policy) {
+    d.hiddenRecordBits = std::vector<uint64_t>{};
+    d.mountHiddenBits.clear();
+    if (!policy.active() || d.fileRecords.empty()) return;
+    using Mask = PreparedVisibilityPolicy::Mask;
+    const uint32_t n = d.fileRecords.size();
+    auto &records = *d.fileRecords.values;
+    const PreparedVisibilityPolicy prepared(d, policy);
+    // 0 = unvisited, 3 = on the current trail, 2 = resolved.
+    std::vector<uint8_t> state(n);
+    // One byte per row for the common single-mask case; full masks only
+    // for multi-mount devices that track visibility per mount point.
+    std::vector<uint8_t> narrow;
+    std::vector<Mask> wide;
+    if (prepared.perMount()) wide.resize(n);
+    else narrow.resize(n);
+    auto children = [&](uint32_t r) -> Mask { return wide.empty() ? narrow[r] : wide[r]; };
+    auto setChildren = [&](uint32_t r, Mask m) {
+        if (wide.empty()) narrow[r] = uint8_t(m);
+        else wide[r] = m;
+    };
+    std::vector<uint32_t> trail;
+    for (uint32_t row = 0; row < n; ++row) {
+        if (state[row]) continue;
+        trail.clear();
+        auto cur = row;
+        while (cur < n && !state[cur]) {
+            state[cur] = 3;
+            trail.push_back(cur);
+            if (records[cur].flags & (RootFlag | AnchorFlag | InvalidFlag)) { cur = NoParent; break; }
+            cur = records[cur].parentRecordIdx;
+        }
+        // Reaching a row of the current trail is a parent cycle: hide it.
+        Mask inherited = 0;
+        if (cur < n)
+            inherited = state[cur] == 2 ? prepared.inheritedFrom(d, cur, children(cur)) : prepared.full();
+        // Parent first: excluded subtrees need no per-descendant path building
+        // unless a mount point still exposes them.
+        for (auto it = trail.rbegin(); it != trail.rend(); ++it) {
+            const auto id = *it;
+            // Hidden on every mount point that exposes it: no path to build.
+            const auto exposure = prepared.exposed(d, id);
+            const auto own = (inherited & exposure) == exposure ? prepared.full()
+                                                                 : prepared.childrenMask(d, id, inherited);
+            setChildren(id, own);
+            state[id] = 2;
+            inherited = prepared.inheritedFrom(d, id, own);
+        }
+    }
+    const auto words = (std::size_t(n) + 63) / 64;
+    std::vector<uint64_t> hidden(words);
+    const int mounts = prepared.perMount() ? prepared.mountCount() : 0;
+    std::vector<std::vector<uint64_t>> perMount(mounts, std::vector<uint64_t>(mounts ? words : 0));
+    bool partial = false;
+    for (uint32_t row = 0; row < n; ++row) {
+        // Root attributes hide the root row, but are not inherited by children.
+        const auto mask = prepared.rowMask(d, row, children(row));
+        const auto bit = 1ull << (row % 64);
+        if (prepared.recordHidden(d, row, mask)) hidden[row / 64] |= bit;
+        if (mounts) {
+            for (int m = 0; m < mounts; ++m)
+                if (mask >> m & 1) perMount[m][row / 64] |= bit;
+            partial = partial || prepared.partial(d, row, mask);
+        }
+    }
+    d.hiddenRecordBits = std::move(hidden);
+    if (partial)
+        for (auto &bits : perMount) {
+            d.mountHiddenBits.emplace_back();
+            d.mountHiddenBits.back() = std::move(bits);
+        }
+}
+IndexPolicy IndexController::currentIndexPolicy() const {
+    std::shared_lock lock(indexMutex_);return indexPolicy_;
+}
+void IndexController::setIndexPolicy(const IndexPolicy &policy) {
+    PublicationLock publication(*this);
+    std::vector<std::shared_ptr<const DeviceIndex>> devices;
+    {
+        std::unique_lock lock(indexMutex_); indexPolicy_=policy; devices=world_->devices;
+    }
+    for (auto &old:devices) {
+        auto next=std::make_shared<DeviceIndex>(*old); updatePolicyVisibility(*next,policy); old=std::move(next);
+    }
+    auto world=buildWorld(std::move(devices),currentIndexPolicy());
+    std::unique_lock lock(indexMutex_);world_=std::move(world);
+}
+void IndexController::setSavedIndexInfoProvider(SavedIndexInfoProvider p) {
+    std::unique_lock lock(indexMutex_);
+    savedIndexInfoProvider_ = std::move(p);
+}
+std::shared_ptr<const IndexController::DeviceIndex> IndexController::sharedDeviceIndex(quint64 id) const {
+    std::shared_lock lock(indexMutex_);
+    for (auto &d : world_->devices)
+        if (d->indexId == id)
+            return d;
+    return {};
+}
+const IndexController::DeviceIndex *IndexController::deviceIndex(quint64 id) const {
+    return sharedDeviceIndex(id).get();
+}
+std::shared_ptr<IndexController::Staging> IndexController::stagingForRequest(quint32 id) const {
+    std::shared_lock lock(indexMutex_);
+    auto it = staging_.find(id);
+    return it == staging_.end() ? nullptr : it->second;
+}
+quint64 IndexController::addDevice(const QString &id, const QString &node, const QString &fs,
+                                   const QString &label, const QStringList &points, const QString &primary,
+                                   const std::vector<BlockDeviceMountInfo> &mounts, quint32 request) {
+    // Runs on the GUI thread when a scan starts. It never takes
+    // publicationMutex_, so a long cache load or world merge cannot block it;
+    // identity allocation is serialized by indexMutex_ alone.
+    {
+        std::lock_guard replay(replayMutex_);
+        nativeScanReplay_[id].clear();
+    }
+    auto s = std::make_shared<Staging>();
+    auto &d = *s->device;
+    std::unique_lock lock(indexMutex_);
+    for (auto &old : world_->devices)
+        if (old->deviceId == id) {
+            s->previous = old;
+            d.indexId = old->indexId;
+            d.generation = old->generation + 1;
+            d.showOfflineResults = old->showOfflineResults;
+            d.lastKnownMountPoints = old->lastKnownMountPoints;
+            d.lastKnownPrimaryMountPoint = old->lastKnownPrimaryMountPoint;
+            d.lastKnownMounts = old->lastKnownMounts;
+            break;
+        }
+    if (!d.indexId)
+        for (auto &[r, pending] : staging_)
+            if (pending->device->deviceId == id) {
+                d.indexId = pending->device->indexId;
+                d.generation = pending->device->generation + 1;
+                d.lastKnownMountPoints = pending->device->lastKnownMountPoints;
+                d.lastKnownPrimaryMountPoint = pending->device->lastKnownPrimaryMountPoint;
+                d.lastKnownMounts = pending->device->lastKnownMounts;
+                break;
+            }
+    // A saved index being installed for this device reserved its identity.
+    if (!d.indexId)
+        if (auto reserved = loadingIndexIds_.find(id); reserved != loadingIndexIds_.end()) {
+            d.indexId = reserved->second.first;
+            d.generation = reserved->second.second + 1;
+        }
+    for (auto it = staging_.begin(); it != staging_.end();)
+        if (it->second->device->deviceId == id)
+            it = staging_.erase(it);
+        else
+            ++it;
+    if (!d.indexId) {
+        if (nextIndexId_ > RecordHandle::MaxIndexId)
+            throw std::length_error("Too many indexed devices");
+        d.indexId = nextIndexId_++;
+    }
+    d.deviceId = id;
+    d.devNode = node;
+    d.fsType = fs;
+    d.label = label;
+    d.mountPoints = points;
+    d.primaryMountPoint = primary;
+    d.mounts = mounts;
+    d.mounted = !points.empty();
+    d.rememberMountGeometry();
+    staging_[request] = s;
+    return d.indexId;
+}
+void IndexController::appendDeviceFileRecordsByRequestId(quint32 id, const std::vector<FileRecord> &v) {
+    if (auto s = stagingForRequest(id)) {
+        std::lock_guard lock(s->mutex);
+        if (!s->built) {
+            s->records.insert(s->records.end(),v.begin(),v.end());
+        }
+    }
+}
+void IndexController::appendDeviceFileRecordNamespacesByRequestId(quint32 id,
+                                                                  const std::vector<FileRecordNamespace> &v) {
+    if (auto s = stagingForRequest(id)) {
+        std::lock_guard lock(s->mutex);
+        if (!s->built) {
+            s->namespaces.insert(s->namespaces.end(),v.begin(),v.end());
+        }
+    }
+}
+void IndexController::appendDeviceStringPoolByRequestId(quint32 id, QByteArrayView v) {
+    if (auto s = stagingForRequest(id)) {
+        std::lock_guard lock(s->mutex);
+        if (!s->built)
+            s->names.insert(s->names.end(), v.begin(), v.end());
+    }
+}
+bool IndexController::validateScanSidecarsByRequestId(quint32 id, QString *error) {
+    auto s = stagingForRequest(id);
+    if (!s) {
+        if (error)
+            *error = QStringLiteral("Scan was cancelled.");
+        return false;
+    }
+    std::lock_guard lock(s->mutex);
+    if (!s->error.isEmpty()) { if (error) *error=s->error; return false; }
+    const auto n = s->records.size();
+    const auto spaces = s->namespaces.size();
+    if (spaces && spaces != n) {
+        if (error) *error = QStringLiteral("Namespace count does not match records.");
+        return false;
+    }
+    // Name-span validation belongs to the worker's mapping pass, not the GUI.
+    return true;
+}
+void IndexController::buildCompact(Staging &s) {
+    if (s.built)
+        return;
+    auto &d = *s.device;
+    // The streaming vector grows geometrically. Release that spare capacity
+    // before building the replacement core, not after it overlaps the old core.
+    s.names.shrink_to_fit();
+    auto input = std::span<FileRecord>(s.records);
+    auto spaces = std::span<const FileRecordNamespace>(s.namespaces);
+    auto n = input.size();
+    if (n > RecordMask)
+        throw std::length_error("Compact search world exceeds 16,777,216 records");
+    if (!spaces.empty() && spaces.size() != n)
+        throw std::runtime_error("Invalid namespace sidecar");
+    auto ns = [&](uint32_t i) { return spaces.empty() ? FileRecordNamespace{} : spaces[i]; };
+    // Repack names before allocating compact rows. Persistence expects a NUL
+    // after each span; raw scanners omit it. Keep just one pool during the
+    // expensive old/new-core overlap, including when live rows were deleted.
+    {
+        std::size_t bytes=0;
+        for (uint32_t i=0;i<n;++i) {
+            bytes+=std::size_t(input[i].nameLen)+1;
+        }
+        if (bytes>UINT32_MAX) throw std::length_error("Name pool exceeds 4 GiB");
+        std::vector<char> padded; padded.reserve(bytes);
+        for (uint32_t i=0;i<n;++i) {
+            auto& r=input[i];
+            if (uint64_t(r.nameOffset)+r.nameLen>s.names.size()) throw std::runtime_error("Invalid name span");
+            const auto start=s.names.data()+r.nameOffset;
+            const auto offset=padded.size();
+            padded.insert(padded.end(),start,start+r.nameLen); padded.push_back(0);
+            r.nameOffset=offset;
+        }
+        s.names=std::move(padded);
+#if defined(__GLIBC__)
+        ::malloc_trim(0);
+#endif
+    }
+    auto name = [&](uint32_t i) -> std::string_view {
+        auto &r = input[i];
+        if (uint64_t(r.nameOffset) + r.nameLen > s.names.size())
+            throw std::runtime_error("Invalid name span");
+        return {s.names.data() + r.nameOffset, r.nameLen};
+    };
+    struct Dir {
+        uint64_t ns, inode;
+        uint32_t row;
+    };
+    std::vector<Dir> dirs;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (input[i].flags & FileRecord_IsDir)
+            dirs.push_back({ns(i).fsNamespace, input[i].fsIndex, i});
+    }
+    auto less = [](const Dir &a, const Dir &b) {
+        return std::tie(a.ns, a.inode, a.row) < std::tie(b.ns, b.inode, b.row);
+    };
+    tbb::parallel_sort(dirs.begin(), dirs.end(), less);
+    // Resolve parents with transient directory identities, before name reordering.
+    for (uint32_t i = 0; i < n; ++i) {
+        auto &r = input[i];
+        auto space = ns(i);
+        r.parentRecordIdx = NoParent;
+        if (r.fsIndex == r.parentFsIndex && space.fsNamespace == space.parentFsNamespace) {
+            r.flags |= RootFlag;
+            continue;
+        }
+        auto it = std::lower_bound(dirs.begin(), dirs.end(), Dir{space.parentFsNamespace, r.parentFsIndex, 0},
+                                   less);
+        if (it != dirs.end() && it->ns == space.parentFsNamespace && it->inode == r.parentFsIndex)
+            r.parentRecordIdx = it->row;
+        else if (d.isBtrfs() && r.parentFsIndex == 256 && space.fsNamespace == space.parentFsNamespace &&
+                 std::any_of(d.mounts.begin(), d.mounts.end(),
+                             [&](const auto &m) { return m.btrfsRootId == space.fsNamespace; }))
+            r.flags |= AnchorFlag;
+        else
+            r.flags |= InvalidFlag;
+    }
+    dirs.clear();
+    dirs.shrink_to_fit();
+    // Missing ancestors/cycles are invalid, never fabricated mount-root paths.
+    std::vector<uint8_t> state(n, 0);
+    std::vector<uint32_t> chain;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (state[i])
+            continue;
+        chain.clear();
+        uint32_t cur = i;
+        while (cur < n && !state[cur] && !(input[cur].flags & (RootFlag | InvalidFlag | AnchorFlag))) {
+            state[cur] = 1;
+            chain.push_back(cur);
+            cur = input[cur].parentRecordIdx;
+        }
+        bool valid = cur < n && ((input[cur].flags & (RootFlag | AnchorFlag)) || state[cur] == 2) &&
+                     !(input[cur].flags & InvalidFlag);
+        if (cur < n && (input[cur].flags & (RootFlag | AnchorFlag)))
+            state[cur] = 2;
+        for (auto r : chain) {
+            state[r] = valid ? 2 : 3;
+            if (!valid)
+                input[r].flags |= InvalidFlag;
+        }
+        if (input[i].flags & InvalidFlag)
+            state[i] = 3;
+    }
+    // Sorting reads tiny name references rather than faulting all raw records.
+    struct NameRef { uint32_t offset; uint16_t length; };
+    std::vector<NameRef> refs(n);
+    for (uint32_t i=0;i<n;++i) {
+        name(i); // validate before exposing offsets
+        refs[i]={input[i].nameOffset,input[i].nameLen};
+    }
+    std::vector<uint32_t> permutation(n);
+    std::iota(permutation.begin(), permutation.end(), 0);
+    tbb::parallel_sort(permutation.begin(), permutation.end(), [&](auto a, auto b) {
+        int c = compareNames({s.names.data()+refs[a].offset,refs[a].length},
+                             {s.names.data()+refs[b].offset,refs[b].length});
+        return c ? c < 0 : a < b;
+    });
+    std::vector<NameRef>().swap(refs);
+    std::vector<uint32_t> inverse(n);
+    for (uint32_t i = 0; i < n; ++i)
+        inverse[permutation[i]] = i;
+    // An unchanged volume needs neither a second compact core nor new saved
+    // orders. Compare every field and parent/name, not a probabilistic digest.
+    if (s.previous && s.previous->fileRecords.size() == n && s.previous->deletedRecordBits.empty()) {
+        const auto &previous = *s.previous;
+        bool identical = true;
+        for (uint32_t old=0;old<n && identical;++old) {
+            const auto row = inverse[old];
+            const auto &r = input[old];
+            const auto before = previous.fileRecords[row];
+            const auto parent = r.parentRecordIdx<n ? inverse[r.parentRecordIdx] : NoParent;
+            const auto space = ns(old);
+            const auto beforeSpace = previous.namespaceForRecord(row);
+            identical = r.fsIndex==before.fsIndex && r.size==before.size &&
+                r.modificationTime==before.modificationTime && r.creationTime==before.creationTime &&
+                r.flags==(*previous.fileRecords.values)[row].flags && parent==before.parentRecordIdx &&
+                space.fsNamespace==beforeSpace.fsNamespace &&
+                name(old)==previous.recordName(row);
+        }
+        if (identical) {
+            d.fileRecords=previous.fileRecords; d.stringPool=previous.stringPool;
+            d.sizeOrder=previous.sizeOrder; d.modifiedOrder=previous.modifiedOrder;
+            d.nameOrder=previous.nameOrder;d.inodeOrder=previous.inodeOrder;d.entryOrder=previous.entryOrder;d.nameTail=previous.nameTail;
+            d.indexedFsNamespaces=previous.indexedFsNamespaces;
+            d.generation=previous.generation; d.contentRevision=previous.contentRevision;
+            d.isReady=true; d.staleReasons=IndexStaleReason::None;
+            d.lastUpdatedTime=d.lastIndexedTime=QDateTime::currentSecsSinceEpoch();
+            std::vector<char>().swap(s.names);
+            s.built=true;
+            return;
+        }
+    }
+    d.indexedFsNamespaces = {0};
+    for (uint32_t i = 0; i < n; ++i) {
+        auto space = ns(i).fsNamespace;
+        if (space)
+            d.indexedFsNamespaces.push_back(space);
+    }
+    std::sort(d.indexedFsNamespaces.begin(), d.indexedFsNamespaces.end());
+    d.indexedFsNamespaces.erase(std::unique(d.indexedFsNamespaces.begin(), d.indexedFsNamespaces.end()),
+                                d.indexedFsNamespaces.end());
+    d.indexedFsNamespaces.shrink_to_fit();
+    if (d.indexedFsNamespaces.size() > 65536)
+        throw std::length_error("Too many filesystem namespaces");
+    std::vector<CompactRecord> compact(n);
+    std::vector<WideRecordValues> wide;
+    // Keep the scanner's name pool once. Record ordering does not require a
+    // second, reordered copy of every filename.
+    for (uint32_t old = 0; old < n; ++old) {
+        auto i = inverse[old];
+        auto &r = input[old];
+        auto &c = compact[i];
+        c.fsIndex = r.fsIndex >= UINT32_MAX ? UINT32_MAX : quint32(r.fsIndex);
+        c.size = r.size;
+        c.modificationTime = r.modificationTime >= UINT32_MAX ? UINT32_MAX : quint32(r.modificationTime);
+        c.creationTime = r.creationTime;
+        c.parentRecordIdx = r.parentRecordIdx < n ? inverse[r.parentRecordIdx] : NoParent;
+        auto namespaceIndex = uint16_t(std::lower_bound(d.indexedFsNamespaces.begin(),
+                                                        d.indexedFsNamespaces.end(), ns(old).fsNamespace) -
+                                       d.indexedFsNamespaces.begin());
+        c.nameOffset = r.nameOffset;
+        c.nameLen = std::min<quint16>(r.nameLen, 255);
+        c.flags = r.flags;
+        c.namespaceIndex = std::min<quint16>(namespaceIndex, 255);
+        if (r.fsIndex >= UINT32_MAX || r.modificationTime >= UINT32_MAX || r.nameLen >= 255 ||
+            namespaceIndex >= 255)
+            wide.push_back({i, r.fsIndex, r.modificationTime, r.nameLen, namespaceIndex});
+    }
+    std::sort(wide.begin(),wide.end(),[](const auto& a,const auto& b){return a.row<b.row;});
+    std::vector<uint32_t>().swap(permutation);
+    std::vector<uint32_t>().swap(inverse);
+    std::vector<uint8_t>().swap(state);
+#if defined(__GLIBC__)
+    ::malloc_trim(0);
+#endif
+    d.nameOrder = std::vector<uint32_t>{}; d.inodeOrder = std::vector<uint32_t>{};
+    d.fileRecords = std::move(compact);
+    d.fileRecords.wideValues = std::move(wide);
+    d.stringPool = std::move(s.names);
+    std::vector<FileRecord>().swap(s.records);
+    std::vector<FileRecordNamespace>().swap(s.namespaces);
+    std::vector<char>().swap(s.names);
+    std::vector<uint32_t> sizes(n), modified(n);
+    std::iota(sizes.begin(), sizes.end(), 0);
+    std::iota(modified.begin(), modified.end(), 0);
+    auto &records = *d.fileRecords.values;
+    tbb::parallel_invoke(
+        [&] {
+            tbb::parallel_sort(sizes.begin(), sizes.end(), [&](auto a, auto b) {
+                auto x = records[a].size, y = records[b].size;
+                return x != y ? x < y : a < b;
+            });
+        },
+        [&] {
+            tbb::parallel_sort(modified.begin(), modified.end(), [&](auto a, auto b) {
+                auto x = d.fileRecords.modificationTimeAt(a), y = d.fileRecords.modificationTimeAt(b);
+                return x != y ? x < y : a < b;
+            });
+        });
+    d.sizeOrder = std::move(sizes);
+    d.modifiedOrder = std::move(modified);
+    d.contentRevision=s.previous?s.previous->contentRevision+1:1;
+    d.isReady = true;
+    d.staleReasons = IndexStaleReason::None;
+    d.lastUpdatedTime = d.lastIndexedTime = QDateTime::currentSecsSinceEpoch();
+    buildLiveLookups(d);
+    s.built = true;
+}
+void IndexController::buildLiveLookups(DeviceIndex& d) {
+    const auto n=d.fileRecords.size();
+    if(d.nameOrder.empty()){std::vector<uint32_t> rows(n);std::iota(rows.begin(),rows.end(),0);d.nameOrder=std::move(rows);}
+    auto inode=[&](uint32_t row){return std::tuple(d.namespaceForRecord(row).fsNamespace,d.fileRecords.fsIndexAt(row),row);};
+    auto entry=[&](uint32_t row){const auto r=d.fileRecords[row];return std::tuple(d.namespaceForRecord(row).parentFsNamespace,r.parentFsIndex,d.recordName(row),row);};
+    tbb::parallel_invoke([&]{if(d.inodeOrder.empty()){std::vector<uint32_t> rows(n);std::iota(rows.begin(),rows.end(),0);tbb::parallel_sort(rows.begin(),rows.end(),[&](auto a,auto b){return inode(a)<inode(b);});d.inodeOrder=std::move(rows);}},
+        [&]{if(d.entryOrder.empty()){std::vector<uint32_t> rows(n);std::iota(rows.begin(),rows.end(),0);tbb::parallel_sort(rows.begin(),rows.end(),[&](auto a,auto b){return entry(a)<entry(b);});d.entryOrder=std::move(rows);}});
+}
+namespace {
+// Result keys hold a 24-bit world row, so all devices share 16,777,216 slots.
+// Each device gets its records plus live-growth headroom, 64 Ki-aligned. When
+// that does not fit, headroom shrinks step by step down to the exact counts;
+// only a world whose records genuinely exceed the key space is rejected. A
+// device that outgrows its slot later just triggers a re-merge, never a scan.
+constexpr uint64_t SlotCapacity = uint64_t(RecordMask) + 1, SlotAlign = 65536;
+uint64_t slotWithHeadroom(uint64_t n) {
+    return (n + std::max<uint64_t>(SlotAlign, n / 8) + SlotAlign - 1) / SlotAlign * SlotAlign;
+}
+uint64_t slotAligned(uint64_t n) { return (n + 1024 + SlotAlign - 1) / SlotAlign * SlotAlign; }
+uint64_t slotSmall(uint64_t n) { return (n + 1024 + 1023) / 1024 * 1024; }
+uint64_t slotExact(uint64_t n) { return n + 1; }
+std::vector<uint32_t> deviceSlotOffsets(const std::vector<std::shared_ptr<const IC::DeviceIndex>> &devices) {
+    auto layout = [&](uint64_t (*slot)(uint64_t)) -> std::optional<std::vector<uint32_t>> {
+        std::vector<uint32_t> offsets;
+        uint64_t offset = 0;
+        for (std::size_t i = 0; i < devices.size(); ++i) {
+            if (offset > SlotCapacity) return std::nullopt;
+            offsets.push_back(uint32_t(offset));
+            // The last slot ends at the key space, so it needs no headroom.
+            const uint64_t n = devices[i]->fileRecords.size();
+            offset += i + 1 == devices.size() ? n : slot(n);
+        }
+        if (offset > SlotCapacity) return std::nullopt;
+        return offsets;
+    };
+    for (auto slot : {slotWithHeadroom, slotAligned, slotSmall, slotExact})
+        if (auto offsets = layout(slot)) return std::move(*offsets);
+    uint64_t records = 0;
+    for (auto &d : devices) records += d->fileRecords.size();
+    throw std::length_error(QStringLiteral("Indexed devices hold %1 records in total; the search world is "
+                                           "limited to 16,777,216 records across all devices")
+                                .arg(records)
+                                .toStdString());
+}
+} // namespace
+std::shared_ptr<const IndexController::SearchWorld>
+IndexController::buildWorld(std::vector<std::shared_ptr<const DeviceIndex>> devices, const IndexPolicy &policy) {
+    auto w = std::make_shared<SearchWorld>();
+    w->policy = policy;
+    w->devices = std::move(devices);
+    w->offsets = deviceSlotOffsets(w->devices);
+    auto merge = [&](int column) {
+        auto order = std::make_shared<IndexSequence<uint32_t>>();
+        std::size_t count = 0;
+        for (auto &d : w->devices)
+            if (d->isReady && d->isSearchable())
+                count += d->fileRecords.size();
+        order->reserve(count);
+        struct Cursor {
+            std::size_t device;
+            uint32_t position, row;
+        };
+        auto rowAt = [&](std::size_t device, uint32_t pos) {
+            auto &d = *w->devices[device];
+            return column == 0 ? (d.nameOrder.empty() ? pos : d.nameOrder[pos]) : column == 1 ? d.sizeOrder[pos] : d.modifiedOrder[pos];
+        };
+        auto cmp = [&](const Cursor &a, const Cursor &b) {
+            auto &x = *w->devices[a.device];
+            auto &y = *w->devices[b.device];
+            if (column == 0) {
+                auto c = compareNames(x.recordName(a.row), y.recordName(b.row));
+                if (c)
+                    return c > 0;
+            } else {
+                auto &xr = (*x.fileRecords.values)[a.row];
+                auto &yr = (*y.fileRecords.values)[b.row];
+                auto k = column == 1 ? xr.size : x.fileRecords.modificationTimeAt(a.row);
+                auto l = column == 1 ? yr.size : y.fileRecords.modificationTimeAt(b.row);
+                if (k != l)
+                    return k > l;
+            }
+            return std::tie(a.device, a.row) > std::tie(b.device, b.row);
+        };
+        std::priority_queue<Cursor, std::vector<Cursor>, decltype(cmp)> heap(cmp);
+        for (std::size_t i = 0; i < w->devices.size(); ++i) {
+            auto &d = *w->devices[i];
+            if (d.isReady && d.isSearchable() && !d.fileRecords.empty())
+                heap.push({i, 0, rowAt(i, 0)});
+        }
+        while (!heap.empty()) {
+            auto c = heap.top();
+            heap.pop();
+            auto &d = *w->devices[c.device];
+            const auto flags=(*d.fileRecords.values)[c.row].flags;
+            if (!(flags & InvalidFlag))
+                d.forEachResultMountForRecord(c.row, [&](int m) {
+                    order->push_back((uint32_t(uint8_t(m)) << 24) | (w->offsets[c.device] + c.row));
+                });
+            if (++c.position < d.fileRecords.size()) {
+                c.row = rowAt(c.device, c.position);
+                heap.push(c);
+            }
+        }
+        w->orders[column] = order;
+    };
+    tbb::parallel_invoke([&] { merge(0); }, [&] { merge(1); }, [&] { merge(2); });
+    return w;
+}
+bool IndexController::publishDevice(std::shared_ptr<const DeviceIndex> candidate,
+                                    const std::shared_ptr<const DeviceIndex> &expected, bool runtimeOnly) {
+    PublicationLock publication(*this);
+    std::vector<std::shared_ptr<const DeviceIndex>> devices;
+    {
+        std::shared_lock lock(indexMutex_);
+        devices = world_->devices;
+    }
+    auto it = std::find_if(devices.begin(), devices.end(),
+                           [&](auto &d) { return d->indexId == candidate->indexId; });
+    if (it == devices.end())
+        return false; // forgotten while a worker built: never resurrect
+    auto current = *it;
+    auto copyRuntime = [](DeviceIndex &to, const DeviceIndex &from) {
+        to.mounted = from.mounted;
+        to.showOfflineResults = from.showOfflineResults;
+        to.mountPoints = from.mountPoints;
+        to.primaryMountPoint = from.primaryMountPoint;
+        to.mounts = from.mounts;
+        to.label = from.label;
+        to.devNode = from.devNode;
+        to.fsType = from.fsType;
+        to.lastKnownMountPoints = from.lastKnownMountPoints;
+        to.lastKnownPrimaryMountPoint = from.lastKnownPrimaryMountPoint;
+        to.lastKnownMounts = from.lastKnownMounts;
+    };
+    std::shared_ptr<DeviceIndex> next;
+    if (runtimeOnly) {
+        // A runtime update overlays the newest core, not obsolete rows/generation.
+        next = std::make_shared<DeviceIndex>(*current);
+        copyRuntime(*next, *candidate);
+    } else {
+        if (!expected || current->generation != expected->generation ||
+            current->fileRecords.values != expected->fileRecords.values)
+            return false;
+        next = std::make_shared<DeviceIndex>(*candidate);
+        copyRuntime(*next, *current);
+        auto newReasons =
+            IndexStaleReason(quint32(candidate->staleReasons) & ~quint32(expected->staleReasons));
+        next->staleReasons = current->staleReasons | newReasons;
+        next->lastIndexedTime = current->lastIndexedTime;
+        next->lastUpdatedTime = std::max(next->lastUpdatedTime, current->lastUpdatedTime);
+    }
+    IndexPolicy policy;
+    { std::shared_lock lock(indexMutex_); policy=indexPolicy_; }
+    const bool sameGeometry = runtimeOnly && current->isSearchable() == next->isSearchable() &&
+        current->mountPoints == next->mountPoints && current->primaryMountPoint == next->primaryMountPoint &&
+        current->fsType == next->fsType && current->mounts.size() == next->mounts.size() &&
+        std::equal(current->mounts.begin(), current->mounts.end(), next->mounts.begin(), [](const auto& a, const auto& b) {
+            return a.mountPoint == b.mountPoint && a.root == b.root && a.btrfsRootId == b.btrfsRootId && a.subvolPath == b.subvolPath && a.fsType == b.fsType;
+        });
+    if (sameGeometry) {
+        // Mount availability/label changes do not change result coordinates.
+        // Reuse the three immutable orders rather than merging millions of rows.
+        std::unique_lock lock(indexMutex_);
+        auto w = std::make_shared<SearchWorld>(*world_);
+        for (auto& device : w->devices) if (device->indexId == next->indexId) device = next;
+        world_ = std::move(w);
+        return true;
+    }
+    updatePolicyVisibility(*next,policy);
+    *it = next;
+    auto w = buildWorld(std::move(devices),currentIndexPolicy());
+    {
+        std::unique_lock lock(indexMutex_);
+        world_ = std::move(w);
+    }
+    return true;
+}
+
+bool IndexController::finalizeScan(quint32 request) {
+    auto s = stagingForRequest(request);
+    if (!s)
+        return false;
+    {
+        // Cache loading and scanning start together. Take the comparison core
+        // here, after the cache has published, not at scan-start time.
+        auto previous=sharedDeviceIndex(s->device->indexId);
+        std::lock_guard lock(s->mutex);
+        s->previous=std::move(previous);
+        buildCompact(*s);
+    }
+    PublicationLock publication(*this);
+    std::vector<std::shared_ptr<const DeviceIndex>> devices;
+    {
+        std::shared_lock lock(indexMutex_);
+        auto it = staging_.find(request);
+        if (it == staging_.end() || it->second != s)
+            return false;
+        devices = world_->devices;
+    }
+    auto it = std::find_if(devices.begin(), devices.end(),
+                           [&](auto &d) { return d->indexId == s->device->indexId; });
+    std::shared_ptr<const DeviceIndex> published;
+    {
+        std::lock_guard stageLock(s->mutex);
+        IndexPolicy policy;
+        { std::shared_lock lock(indexMutex_); policy=indexPolicy_; }
+        updatePolicyVisibility(*s->device,policy);
+        published = std::make_shared<const DeviceIndex>(*s->device);
+    }
+    std::shared_ptr<const SearchWorld> w;
+    const bool sameCore = it != devices.end() && (*it)->fileRecords.values == published->fileRecords.values &&
+        samePolicyVisibility(**it, *published) &&
+        (*it)->isSearchable()==published->isSearchable() && (*it)->mountPoints==published->mountPoints &&
+        (*it)->mounts.size()==published->mounts.size() &&
+        std::equal((*it)->mounts.begin(),(*it)->mounts.end(),published->mounts.begin(),[](const auto& a,const auto& b) {
+            return a.mountPoint==b.mountPoint && a.root==b.root && a.btrfsRootId==b.btrfsRootId && a.subvolPath==b.subvolPath && a.fsType==b.fsType;
+        });
+    if (sameCore) {
+        std::shared_lock lock(indexMutex_);
+        auto reused=std::make_shared<SearchWorld>(*world_);
+        for (auto& device:reused->devices) if (device->indexId==published->indexId) device=published;
+        w=std::move(reused);
+    } else {
+        if (it == devices.end()) devices.push_back(published);
+        else *it=published;
+        w=buildWorld(std::move(devices),currentIndexPolicy());
+    }
+    s->previous.reset();
+    {
+        std::unique_lock lock(indexMutex_);
+        auto found = staging_.find(request);
+        if (found == staging_.end() || found->second != s)
+            return false;
+        world_ = std::move(w);
+    }
+    std::vector<LiveUpdateOperation> operations;
+    {
+        std::lock_guard replayLock(replayMutex_);
+        if(auto replay=nativeScanReplay_.find(published->deviceId);replay!=nativeScanReplay_.end()) {
+            operations=std::move(replay->second);nativeScanReplay_.erase(replay);
+        }
+    }
+    if(!operations.empty())applyLiveUpdateOperationsLocked(published->deviceId,operations);
+#if defined(__GLIBC__)
+    ::malloc_trim(0);
+#endif
+    return true;
+}
+void IndexController::setReadyState(quint32 request, bool ready) {
+    if (ready)
+        finalizeScan(request);
+}
+void IndexController::resolveParentPointersByRequestId(quint32) {}
+void IndexController::buildLowercaseStringPoolByRequestId(quint32) {}
+void IndexController::sortByNameAscendingParallelByRequestId(quint32) {}
+void IndexController::buildTrigramIndexParallelByRequestId(quint32) {}
+void IndexController::buildBigramIndexParallelByRequestId(quint32) {}
+void IndexController::buildExtensionIndexByRequestId(quint32) {}
+bool IndexController::removeRequestId(quint32 request) {
+    std::unique_lock lock(indexMutex_);
+    return staging_.erase(request) > 0;
+}
+bool IndexController::removeDeviceByRequestId(quint32 request) { return removeRequestId(request); }
+void IndexController::removeDeviceByIndexId(quint64 id) {
+    PublicationLock publication(*this);
+    std::vector<std::shared_ptr<const DeviceIndex>> devices;
+    {
+        std::unique_lock lock(indexMutex_);
+        devices = world_->devices;
+        for (auto it = staging_.begin(); it != staging_.end();)
+            if (it->second->device->indexId == id)
+                it = staging_.erase(it);
+            else
+                ++it;
+    }
+    std::erase_if(devices, [&](auto &d) { return d->indexId == id; });
+    auto w = buildWorld(std::move(devices),currentIndexPolicy());
+    {
+        std::unique_lock lock(indexMutex_);
+        world_ = std::move(w);
+    }
+    Q_EMIT deviceRemoved(id);
+}
+bool IndexController::removeDeviceByDeviceId(const QString &id) {
+    quint64 index = 0;
+    {
+        std::shared_lock lock(indexMutex_);
+        for (auto &d : world_->devices)
+            if (d->deviceId == id)
+                index = d->indexId;
+    }
+    if (!index)
+        return false;
+    removeDeviceByIndexId(index);
+    return true;
+}
+FileRecordNamespace IndexController::DeviceIndex::namespaceForRecord(uint32_t i) const {
+    if (i >= fileRecords.size())
+        return {};
+    auto p = uint32_t((*fileRecords.values)[i].parentRecordIdx);
+    auto index = fileRecords.namespaceIndexAt(i);
+    auto current = index < indexedFsNamespaces.size() ? indexedFsNamespaces[index] : 0;
+    auto parent = p < fileRecords.size() ? fileRecords.namespaceIndexAt(p) : index;
+    return {current, parent < indexedFsNamespaces.size() ? indexedFsNamespaces[parent] : 0};
+}
+std::string_view IndexController::DeviceIndex::recordName(uint32_t i) const {
+    if (i >= fileRecords.size())
+        return {};
+    auto &r = (*fileRecords.values)[i];
+    auto length = fileRecords.nameLengthAt(i);
+    if (uint64_t(r.nameOffset) + length >= namePoolSize())
+        return {};
+    return {nameData(r.nameOffset), length};
+}
+
+std::string IndexController::DeviceIndex::lowercaseRecordName(uint32_t i) const {
+    return folded(recordName(i));
+}
+bool IndexController::DeviceIndex::isFilesystemRootRecord(uint32_t i) const {
+    return i < fileRecords.size() && ((*fileRecords.values)[i].flags & RootFlag);
+}
+std::string IndexController::DeviceIndex::getFullPath(uint32_t i) const {
+    if (i == NoParent)
+        return "/";
+    if (i >= fileRecords.size())
+        return {};
+    std::vector<uint32_t> chain;
+    ParentWalkGuard guard(i, fileRecords.size());
+    for (;;) {
+        auto &r = (*fileRecords.values)[i];
+        if (r.flags & InvalidFlag)
+            return {};
+        if (r.flags & RootFlag)
+            break;
+        chain.push_back(i);
+        if (r.flags & AnchorFlag)
+            break;
+        i = r.parentRecordIdx;
+        // A missing parent or a parent cycle has no path.
+        if (i >= fileRecords.size() || !guard.advance(i))
+            return {};
+    }
+    std::string path;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        auto n = recordName(*it);
+        if (n.empty() || n == "." || n == ".." || n == "/")
+            continue;
+        path += '/';
+        path.append(n);
+    }
+    return path.empty() ? "/" : path;
+}
+int IndexController::DeviceIndex::mountInfoIndexForMountPointIndex(int i) const {
+    if (i < 0 || i >= mountPoints.size())
+        return -1;
+    for (std::size_t j = 0; j < mounts.size(); ++j)
+        if (mounts[j].mountPoint == mountPoints[i])
+            return int(j);
+    return -1;
+}
+bool IndexController::DeviceIndex::mountCanExposeRecord(uint32_t r, int m) const {
+    if (m < 0 || std::size_t(m) >= mounts.size())
+        return false;
+    return !usesNamespaceAwareMountExpansion() ||
+           (mounts[m].btrfsRootId && mounts[m].btrfsRootId == namespaceForRecord(r).fsNamespace);
+}
+bool IndexController::DeviceIndex::policyMountCanExposeRecord(uint32_t r, int i) const {
+    const auto &points = policyMountPoints();
+    const auto &infos = policyMounts();
+    if (i < 0 || i >= points.size())
+        return false;
+    for (const auto &info : infos)
+        if (info.mountPoint == points[i])
+            return !usesNamespaceAwareMountExpansion() ||
+                   (info.btrfsRootId && info.btrfsRootId == namespaceForRecord(r).fsNamespace);
+    return false;
+}
+QString IndexController::DeviceIndex::policyMountedPath(int i, const std::string &path) const {
+    if (path.empty())
+        return {};
+    const auto &points = policyMountPoints();
+    if (i < 0 || i >= points.size())
+        return QString::fromStdString(path);
+    if (path == "/")
+        return QDir::cleanPath(points[i]);
+    return QDir::cleanPath(points[i] + QString::fromStdString(path));
+}
+QString IndexController::DeviceIndex::mountedPathForMountPointIndex(int i, const std::string &path) const {
+    if (path.empty())
+        return {};
+    if (i < 0 || i >= mountPoints.size())
+        return QString::fromStdString(path);
+    auto mount = mountPoints[i];
+    if (path == "/")
+        return QDir::cleanPath(mount);
+    return QDir::cleanPath(mount + QString::fromStdString(path));
+}
+IndexController::RecordHandle IndexController::SearchResultSet::at(std::size_t row) const {
+    if (row >= size())
+        throw std::out_of_range("Search result row");
+    if (descending_)
+        row = size() - 1 - row;
+    return world_->handle(selected_ ? selected_[row] : (*order_)[row]);
+}
+const IndexController::DeviceIndex *
+IndexController::SearchResultSet::deviceForHandle(const RecordHandle &h) const {
+    if (!world_)
+        return nullptr;
+    for (auto &d : world_->devices)
+        if (d->indexId == h.indexId && uint32_t(d->generation) == h.generation)
+            return d.get();
+    return nullptr;
+}
+bool IndexController::SearchResultSet::sameRows(const SearchResultSet& other) const {
+    if(size()!=other.size()||descending_!=other.descending_)return false;
+    if(!world_||!other.world_)return size()==0;
+    if(world_->offsets!=other.world_->offsets||world_->devices.size()!=other.world_->devices.size())return false;
+    for(size_t i=0;i<world_->devices.size();++i)if(world_->devices[i]->indexId!=other.world_->devices[i]->indexId||world_->devices[i]->generation!=other.world_->devices[i]->generation)return false;
+    if(selected_&&other.selected_)return std::equal(selected_.get(),selected_.get()+selectedSize_,other.selected_.get());
+    if(!selected_&&!other.selected_)return order_==other.order_||(order_&&other.order_&&std::equal(order_->begin(),order_->end(),other.order_->begin()));
+    for(size_t i=0;i<size();++i) {auto a=at(i),b=other.at(i);if(a.indexId!=b.indexId||a.recordIdx!=b.recordIdx||a.mountPointIdx!=b.mountPointIdx)return false;}
+    return true;
+}
+int IndexController::SearchResultSet::rowForHandle(const RecordHandle &h) const {
+    auto target = deviceForHandle(h);
+    if (!target || h.recordIdx >= target->fileRecords.size())
+        return -1;
+    auto compare = [&](const RecordHandle &a, const RecordHandle &b) {
+        auto ad = deviceForHandle(a), bd = deviceForHandle(b);
+        auto &x = (*ad->fileRecords.values)[a.recordIdx];
+        auto &y = (*bd->fileRecords.values)[b.recordIdx];
+        int c = 0;
+        if (column_ == SearchResultColumn::Name)
+            c = compareNames(ad->recordName(a.recordIdx), bd->recordName(b.recordIdx));
+        else if (column_ == SearchResultColumn::Path) {
+            auto ap = ad->mountedPathForMountPointIndex(a.mountPointIdx, ad->getFullPath(x.parentRecordIdx))
+                          .toStdString();
+            auto bp = bd->mountedPathForMountPointIndex(b.mountPointIdx, bd->getFullPath(y.parentRecordIdx))
+                          .toStdString();
+            c = compareNames(ap, bp);
+            if (!c)
+                c = compareNames(ad->recordName(a.recordIdx), bd->recordName(b.recordIdx));
+        } else {
+            uint64_t av = column_ == SearchResultColumn::Size ? x.size
+                          : column_ == SearchResultColumn::DateModified
+                              ? ad->fileRecords.modificationTimeAt(a.recordIdx)
+                          : column_ == SearchResultColumn::DateCreated ? x.creationTime
+                                                                       : x.flags & 0x1c;
+            uint64_t bv = column_ == SearchResultColumn::Size ? y.size
+                          : column_ == SearchResultColumn::DateModified
+                              ? bd->fileRecords.modificationTimeAt(b.recordIdx)
+                          : column_ == SearchResultColumn::DateCreated ? y.creationTime
+                                                                       : y.flags & 0x1c;
+            c = av < bv ? -1 : av > bv ? 1 : 0;
+        }
+        if (c)
+            return c;
+        auto index = [&](const DeviceIndex *d) {
+            return std::size_t(std::find_if(world_->devices.begin(), world_->devices.end(),
+                                            [&](auto &v) { return v.get() == d; }) -
+                               world_->devices.begin());
+        };
+        auto ai = index(ad), bi = index(bd);
+        if (column_ == SearchResultColumn::Path || column_ == SearchResultColumn::DateCreated ||
+            column_ == SearchResultColumn::Attributes) {
+            auto ak = (uint32_t(a.mountPointIdx) << 24) | (world_->offsets[ai] + a.recordIdx);
+            auto bk = (uint32_t(b.mountPointIdx) << 24) | (world_->offsets[bi] + b.recordIdx);
+            return ak < bk ? -1 : ak > bk ? 1 : 0;
+        }
+        auto ak = std::tuple(ai, a.recordIdx, a.mountPointIdx),
+             bk = std::tuple(bi, b.recordIdx, b.mountPointIdx);
+        return ak < bk ? -1 : ak > bk ? 1 : 0;
+    };
+    std::size_t lo = 0, hi = size();
+    while (lo < hi) {
+        auto mid = (lo + hi) / 2;
+        auto c = compare(at(mid), h);
+        if (descending_ ? c > 0 : c < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo >= size() || compare(at(lo), h))
+        return -1;
+    return int(lo);
+}
 
 namespace {
-    using Clock = std::chrono::steady_clock;
-
-    qint64 elapsedMsSince(const Clock::time_point start)
-    {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(
-            Clock::now() - start
-        ).count();
-    }
-
-    class PhaseTimer {
-    public:
-        explicit PhaseTimer(QString label, qint64 thresholdMs = 25)
-            : label_(std::move(label)),
-              thresholdMs_(thresholdMs),
-              start_(Clock::now())
-        {
-        }
-
-        ~PhaseTimer()
-        {
-            const qint64 elapsedMs = elapsedMsSince(start_);
-
-#ifdef KERYTHING_ENABLE_LOGGING
-            if (elapsedMs >= thresholdMs_) {
-                std::cerr << label_.toStdString()
-                          << " took "
-                          << elapsedMs
-                          << "ms\n";
-            }
-#endif
-        }
-
-    private:
-        QString label_;
-        qint64 thresholdMs_ = 0;
-        Clock::time_point start_;
-    };
-
-    void appendUnsignedVarint(uint32_t value, std::vector<uint8_t>& out)
-    {
-        while (value >= 0x80) {
-            out.push_back(static_cast<uint8_t>((value & 0x7F) | 0x80));
-            value >>= 7;
-        }
-
-        out.push_back(static_cast<uint8_t>(value));
-    }
-
-    bool readUnsignedVarint(
-        const std::vector<uint8_t>& bytes,
-        std::size_t& offset,
-        std::size_t end,
-        uint32_t& value
-    ) {
-        value = 0;
-        uint32_t shift = 0;
-
-        while (offset < end && shift <= 28) {
-            const uint8_t byte = bytes[offset++];
-            value |= static_cast<uint32_t>(byte & 0x7F) << shift;
-
-            if ((byte & 0x80) == 0) {
-                return true;
-            }
-
-            shift += 7;
-        }
-
+std::string asciiLowercaseCopy(std::string_view text) { return folded(text); }
+bool parseUnsignedDecimal(std::string_view text, quint64 &value) {
+    if (text.empty()) {
         return false;
     }
 
-    void appendCompressedPosting(
-        std::vector<uint8_t>& postings,
-        uint32_t recordIdx,
-        uint32_t& previousRecordIdx,
-        bool& firstPosting
-    ) {
-        const uint32_t encodedValue = firstPosting
-            ? recordIdx
-            : recordIdx - previousRecordIdx;
+    quint64 parsed = 0;
+    const char *begin = text.data();
+    const char *end = text.data() + text.size();
 
-        appendUnsignedVarint(encodedValue, postings);
-        previousRecordIdx = recordIdx;
-        firstPosting = false;
-    }
-
-    // Overload using TrigramEntry
-    template <typename Fn>
-    void forEachRecordIdxForTrigram(
-        const std::vector<IndexController::TrigramEntry>& index,
-        uint32_t trigram,
-        Fn&& fn)
-    {
-        const auto range = std::equal_range(
-            index.begin(),
-            index.end(),
-            IndexController::TrigramEntry{trigram, 0},
-            [](const auto& a, const auto& b) {
-                return a.trigram < b.trigram;
-            }
-        );
-
-        for (auto it = range.first; it != range.second; ++it) {
-            fn(it->recordIdx);
-        }
-    }
-
-    // Overload using compacted trigram index
-    template <typename Fn>
-    void forEachRecordIdxForTrigram(
-        const std::vector<IndexController::TrigramRange>& ranges,
-        const std::vector<uint8_t>& postings,
-        uint32_t trigram,
-        Fn&& fn)
-    {
-        const auto it = std::lower_bound(
-            ranges.begin(),
-            ranges.end(),
-            IndexController::TrigramRange{trigram, 0, 0},
-            [](const auto& a, const auto& b) {
-                return a.trigram < b.trigram;
-            }
-        );
-
-        if (it == ranges.end() || it->trigram != trigram) {
-            return;
-        }
-
-        std::size_t readOffset = it->offset;
-
-        if (readOffset > postings.size()) {
-            return;
-        }
-
-        uint32_t previousRecordIdx = 0;
-
-        for (uint32_t decodedCount = 0; decodedCount < it->count; ++decodedCount) {
-            uint32_t encodedValue = 0;
-
-            if (!readUnsignedVarint(
-                    postings,
-                    readOffset,
-                    postings.size(),
-                    encodedValue
-                )) {
-                return;
-                }
-
-            const uint32_t recordIdx = decodedCount == 0
-                ? encodedValue
-                : previousRecordIdx + encodedValue;
-
-            previousRecordIdx = recordIdx;
-            fn(recordIdx);
-        }
-    }
-
-    struct QueryKeyword {
-        std::string text;
-        std::string lowercaseText;
-    };
-
-    struct QueryPhrase {
-        std::string text;
-        std::string lowercaseText;
-    };
-
-    struct QueryTrigram {
-        uint32_t trigram = 0;
-        std::size_t postingCount = 0;
-    };
-
-    enum class QueryGramKind : uint8_t {
-        Bigram,
-        Trigram
-    };
-
-    struct QueryGram {
-        QueryGramKind kind = QueryGramKind::Trigram;
-        uint32_t gram = 0;
-        std::size_t postingCount = 0;
-    };
-
-    enum class CandidateSourceKind : uint8_t {
-        Bigram,
-        Trigram,
-        Extension
-    };
-
-    struct CandidateSource {
-        CandidateSourceKind kind = CandidateSourceKind::Trigram;
-        uint32_t gram = 0;
-        std::size_t estimatedCount = 0;
-    };
-
-    struct RegexPrefilterPlan {
-        std::vector<std::string> requiredLiterals;
-        std::vector<std::string> caseSensitiveRequiredLiterals;
-        std::optional<IndexController::ExtensionSet> requiredExtensions;
-    };
-
-    struct RankedRegexSource {
-        CandidateSource source;
-        std::string literal;
-    };
-
-    struct EffectiveExtensionFilter {
-        IndexController::ExtensionSet extensions;
-        bool impossible = false;
-
-        [[nodiscard]] bool hasFilter() const noexcept
-        {
-            return !extensions.empty();
-        }
-    };
-
-    bool extensionTokenHasCompoundSuffix(std::string_view extension) noexcept
-    {
-        return extension.find('.') != std::string_view::npos;
-    }
-
-    std::string_view indexedExtensionForFilterToken(std::string_view extension)
-    {
-        if (extension.empty()) {
-            return {};
-        }
-
-        const std::size_t dotPos = extension.rfind('.');
-
-        if (dotPos == std::string_view::npos) {
-            return extension;
-        }
-
-        // Match current invalid-query behavior for tokens such as "foo.":
-        // no indexed bucket can be selected, so no results are returned.
-        if (dotPos + 1 >= extension.size()) {
-            return {};
-        }
-
-        return extension.substr(dotPos + 1);
-    }
-
-    bool extensionFilterTokenCanMatchIndexedExtension(
-        std::string_view extension,
-        std::string_view indexedExtension
-    ) {
-        return indexedExtensionForFilterToken(extension) == indexedExtension;
-    }
-
-    EffectiveExtensionFilter combineExplicitAndRegexExtensionFilters(
-        const IndexController::ExtensionSet& explicitExtensionFilter,
-        const std::optional<IndexController::ExtensionSet>& regexExtensionFilter
-    ) {
-        EffectiveExtensionFilter result;
-
-        if (explicitExtensionFilter.empty()) {
-            if (regexExtensionFilter) {
-                result.extensions = *regexExtensionFilter;
-            }
-
-            return result;
-        }
-
-        if (!regexExtensionFilter || regexExtensionFilter->empty()) {
-            result.extensions = explicitExtensionFilter;
-            return result;
-        }
-
-        /*
-         * explicitExtensionFilter may contain compound suffixes from ext:, such as
-         * "tar.gz". Regex-derived extension filters are final-extension filters,
-         * such as "gz". Keep explicit tokens whose indexed final extension can
-         * survive the regex-derived final-extension constraint.
-         */
-        for (const std::string& explicitExtension : explicitExtensionFilter) {
-            for (const std::string& regexExtension : *regexExtensionFilter) {
-                if (extensionFilterTokenCanMatchIndexedExtension(
-                        explicitExtension,
-                        regexExtension
-                    )) {
-                    result.extensions.insert(explicitExtension);
-                    break;
-                }
-            }
-        }
-
-        result.impossible = result.extensions.empty();
-        return result;
-    }
-
-    bool isAsciiWordCharacter(unsigned char c) noexcept
-    {
-        return std::isalnum(c) || c == '_';
-    }
-
-    std::string asciiLowercaseCopy(std::string_view text)
-    {
-        std::string out(text);
-        std::transform(
-            out.begin(),
-            out.end(),
-            out.begin(),
-            [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            }
-        );
-        return out;
-    }
-
-    bool isWholeWordMatchAt(
-            std::string_view text,
-            std::size_t pos,
-            std::size_t length
-        ) {
-        if (length == 0 || pos > text.size() || pos + length > text.size()) {
-            return false;
-        }
-
-        const bool leftBoundary =
-            pos == 0 ||
-            !isAsciiWordCharacter(static_cast<unsigned char>(text[pos - 1]));
-
-        const bool rightBoundary =
-            pos + length >= text.size() ||
-            !isAsciiWordCharacter(static_cast<unsigned char>(text[pos + length]));
-
-        return leftBoundary && rightBoundary;
-    }
-
-    bool containsWholeWord(std::string_view haystack, std::string_view needle)
-    {
-        if (needle.empty()) {
-            return true;
-        }
-
-        std::size_t pos = 0;
-
-        while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
-            if (isWholeWordMatchAt(haystack, pos, needle.size())) {
-                return true;
-            }
-
-            pos += std::max<std::size_t>(needle.size(), 1);
-        }
-
+    const auto result = std::from_chars(begin, end, parsed, 10);
+    if (result.ec != std::errc{} || result.ptr != end) {
         return false;
     }
 
-    bool matchesKeyword(
-        std::string_view haystack,
-        std::string_view needle,
-        const IndexController::SearchOptions& options
-    ) {
-        return options.matchWholeWord
-            ? containsWholeWord(haystack, needle)
-            : IndexController::contains(haystack, needle);
+    value = parsed;
+    return true;
+}
+
+std::optional<quint64> parseSizeValue(std::string_view text) {
+    if (text.empty()) {
+        return std::nullopt;
     }
 
-    bool matchesPhrase(
-        std::string_view haystack,
-        std::string_view phrase,
-        const IndexController::SearchOptions& options
-    ) {
-        if (phrase.empty()) {
+    std::size_t numberEnd = 0;
+    while (numberEnd < text.size() && (std::isdigit(static_cast<unsigned char>(text[numberEnd])) || text[numberEnd] == '.')) {
+        ++numberEnd;
+    }
+
+    if (numberEnd == 0) {
+        return std::nullopt;
+    }
+
+    auto numeric = text.substr(0,numberEnd);
+    quint64 integer = 0;
+    bool integral = numeric.find('.') == std::string_view::npos;
+    double number = 0;
+    if (integral) {
+        if (!parseUnsignedDecimal(numeric,integer)) return std::nullopt;
+    } else {
+        auto conversion = std::from_chars(numeric.data(),numeric.data()+numeric.size(),number);
+        if (conversion.ec != std::errc() || conversion.ptr != numeric.data()+numeric.size() || !std::isfinite(number) || number < 0)
+            return std::nullopt;
+    }
+
+    const std::string unit = asciiLowercaseCopy(text.substr(numberEnd));
+    quint64 multiplier = 1;
+
+    if (unit.empty() || unit == "b") {
+        multiplier = 1;
+    } else if (unit == "k" || unit == "kb" || unit == "kib") {
+        multiplier = 1024ULL;
+    } else if (unit == "m" || unit == "mb" || unit == "mib") {
+        multiplier = 1024ULL * 1024ULL;
+    } else if (unit == "g" || unit == "gb" || unit == "gib") {
+        multiplier = 1024ULL * 1024ULL * 1024ULL;
+    } else if (unit == "t" || unit == "tb" || unit == "tib") {
+        multiplier = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+    } else if (unit == "p" || unit == "pb" || unit == "pib") {
+        multiplier = 1024ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+    } else {
+        return std::nullopt;
+    }
+
+    if (integral) {
+        if (integer > std::numeric_limits<quint64>::max() / multiplier) return std::nullopt;
+        return integer * multiplier;
+    }
+    long double bytes = static_cast<long double>(number) * multiplier;
+    if (bytes > std::numeric_limits<quint64>::max()) return std::nullopt;
+    return static_cast<quint64>(bytes);
+}
+
+std::optional<std::size_t> rangeSeparatorPosForSizeFilter(std::string_view expression) {
+    if (const std::size_t dotRangePos = expression.find(".."); dotRangePos != std::string_view::npos) {
+        return dotRangePos;
+    }
+
+    if (const std::size_t hyphenRangePos = expression.find('-'); hyphenRangePos != std::string_view::npos) {
+        return hyphenRangePos;
+    }
+
+    return std::nullopt;
+}
+
+std::optional<std::size_t> rangeSeparatorPosForModifiedFilter(std::string_view expression) {
+    if (const std::size_t dotRangePos = expression.find(".."); dotRangePos != std::string_view::npos) {
+        return dotRangePos;
+    }
+
+    // ISO date range shorthand: YYYY-MM-DD-YYYY-MM-DD
+    // The separator hyphen is the one after the first 10-character date.
+    static constexpr std::size_t IsoDateLength = 10;
+    if (expression.size() > IsoDateLength && expression[IsoDateLength] == '-') {
+        return IsoDateLength;
+    }
+
+    return std::nullopt;
+}
+
+// Named size buckets, as Everything defines them (KB = 1024 bytes).
+std::optional<IndexController::ParsedSearchQuery::UInt64Range> sizeBucket(std::string_view text) {
+    constexpr quint64 KiB = 1024, MiB = 1024 * KiB;
+    struct Bucket {
+        std::string_view name;
+        quint64 min;
+        std::optional<quint64> max;
+    };
+    static constexpr std::array<Bucket, 7> buckets{{{"empty", 0, 0},
+                                                    {"tiny", 1, 10 * KiB},
+                                                    {"small", 10 * KiB + 1, 100 * KiB},
+                                                    {"medium", 100 * KiB + 1, MiB},
+                                                    {"large", MiB + 1, 16 * MiB},
+                                                    {"huge", 16 * MiB + 1, 128 * MiB},
+                                                    {"gigantic", 128 * MiB + 1, std::nullopt}}};
+    for (const auto &bucket : buckets)
+        if (text == bucket.name)
+            return IndexController::ParsedSearchQuery::UInt64Range{bucket.min, bucket.max};
+    return std::nullopt;
+}
+
+bool parseSizeFilter(std::string_view expression, IndexController::ParsedSearchQuery::UInt64Range &out) {
+    if (expression.empty()) {
+        return false;
+    }
+
+    // size:large is the whole bucket; comparisons use its edges, so
+    // size:>large means "larger than large" and size:<=small "small or less".
+    {
+        auto op = expression.starts_with(">=") || expression.starts_with("<=") ? expression.substr(0, 2)
+                  : expression.starts_with('>') || expression.starts_with('<') || expression.starts_with('=')
+                      ? expression.substr(0, 1)
+                      : std::string_view();
+        if (auto bucket = sizeBucket(expression.substr(op.size()))) {
+            out = {};
+            if (op.empty() || op == "=")
+                out = *bucket;
+            else if (op == ">=")
+                out.min = bucket->min;
+            else if (op == "<=")
+                out.max = bucket->max;
+            else if (op == ">") {
+                if (!bucket->max)
+                    return false;
+                out.min = *bucket->max + 1;
+            } else {
+                if (*bucket->min == 0)
+                    return false;
+                out.max = *bucket->min - 1;
+            }
             return true;
         }
-
-        return options.matchWholeWord
-            ? containsWholeWord(haystack, phrase)
-            : IndexController::contains(haystack, phrase);
     }
 
-    bool parseUnsignedDecimal(std::string_view text, quint64& value)
-    {
-        if (text.empty()) {
+    if (const std::optional<std::size_t> rangePos = rangeSeparatorPosForSizeFilter(expression)) {
+        const std::size_t separatorLength = expression.substr(*rangePos).starts_with("..") ? 2 : 1;
+
+        const std::string_view minText = expression.substr(0, *rangePos);
+        const std::string_view maxText = expression.substr(*rangePos + separatorLength);
+
+        if (minText.empty() && maxText.empty()) {
             return false;
         }
 
-        quint64 parsed = 0;
-        const char* begin = text.data();
-        const char* end = text.data() + text.size();
+        out = {};
 
-        const auto result = std::from_chars(begin, end, parsed, 10);
-        if (result.ec != std::errc{} || result.ptr != end) {
+        if (!minText.empty()) {
+            const auto bucket = sizeBucket(minText);
+            const std::optional<quint64> min = bucket ? bucket->min : parseSizeValue(minText);
+            if (!min) {
+                return false;
+            }
+
+            out.min = *min;
+        }
+
+        if (!maxText.empty()) {
+            const auto bucket = sizeBucket(maxText);
+            const std::optional<quint64> max = bucket ? bucket->max : parseSizeValue(maxText);
+            if (!max && !(bucket && !bucket->max)) {
+                return false;
+            }
+
+            out.max = max; // "small..gigantic" has no upper edge
+        }
+
+        if (out.min && out.max && *out.min > *out.max) {
             return false;
         }
 
-        value = parsed;
         return true;
     }
 
-    std::optional<quint64> parseSizeValue(std::string_view text)
-    {
-        if (text.empty()) {
-            return std::nullopt;
-        }
-
-        std::size_t numberEnd = 0;
-        while (numberEnd < text.size() &&
-               std::isdigit(static_cast<unsigned char>(text[numberEnd]))) {
-            ++numberEnd;
-        }
-
-        if (numberEnd == 0) {
-            return std::nullopt;
-        }
-
-        quint64 number = 0;
-        if (!parseUnsignedDecimal(text.substr(0, numberEnd), number)) {
-            return std::nullopt;
-        }
-
-        const std::string unit = asciiLowercaseCopy(text.substr(numberEnd));
-        quint64 multiplier = 1;
-
-        if (unit.empty() || unit == "b") {
-            multiplier = 1;
-        }
-        else if (unit == "k" || unit == "kb" || unit == "kib") {
-            multiplier = 1024ULL;
-        }
-        else if (unit == "m" || unit == "mb" || unit == "mib") {
-            multiplier = 1024ULL * 1024ULL;
-        }
-        else if (unit == "g" || unit == "gb" || unit == "gib") {
-            multiplier = 1024ULL * 1024ULL * 1024ULL;
-        }
-        else if (unit == "t" || unit == "tb" || unit == "tib") {
-            multiplier = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
-        }
-        else if (unit == "p" || unit == "pb" || unit == "pib") {
-            multiplier = 1024ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
-        }
-        else {
-            return std::nullopt;
-        }
-
-        if (number > std::numeric_limits<quint64>::max() / multiplier) {
-            return std::nullopt;
-        }
-
-        return number * multiplier;
-    }
-
-    std::optional<std::size_t> rangeSeparatorPosForSizeFilter(std::string_view expression)
-    {
-        if (const std::size_t dotRangePos = expression.find("..");
-            dotRangePos != std::string_view::npos) {
-            return dotRangePos;
-        }
-
-        if (const std::size_t hyphenRangePos = expression.find('-');
-            hyphenRangePos != std::string_view::npos) {
-            return hyphenRangePos;
-        }
-
-        return std::nullopt;
-    }
-
-    std::optional<std::size_t> rangeSeparatorPosForModifiedFilter(std::string_view expression)
-    {
-        if (const std::size_t dotRangePos = expression.find("..");
-            dotRangePos != std::string_view::npos) {
-            return dotRangePos;
-        }
-
-        // ISO date range shorthand: YYYY-MM-DD-YYYY-MM-DD
-        // The separator hyphen is the one after the first 10-character date.
-        static constexpr std::size_t IsoDateLength = 10;
-        if (expression.size() > IsoDateLength &&
-            expression[IsoDateLength] == '-') {
-            return IsoDateLength;
-        }
-
-        return std::nullopt;
-    }
-
-    bool parseSizeFilter(
-        std::string_view expression,
-        IndexController::ParsedSearchQuery::UInt64Range& out
-    ) {
-        if (expression.empty()) {
+    if (expression.starts_with(">=")) {
+        const std::optional<quint64> value = parseSizeValue(expression.substr(2));
+        if (!value) {
             return false;
         }
 
-        if (const std::optional<std::size_t> rangePos =
-                rangeSeparatorPosForSizeFilter(expression)) {
-            const std::size_t separatorLength =
-                expression.substr(*rangePos).starts_with("..") ? 2 : 1;
+        out = {};
+        out.min = *value;
+        return true;
+    }
 
-            const std::string_view minText = expression.substr(0, *rangePos);
-            const std::string_view maxText = expression.substr(*rangePos + separatorLength);
-
-            if (minText.empty() && maxText.empty()) {
-                return false;
-            }
-
-            out = {};
-
-            if (!minText.empty()) {
-                const std::optional<quint64> min = parseSizeValue(minText);
-                if (!min) {
-                    return false;
-                }
-
-                out.min = *min;
-            }
-
-            if (!maxText.empty()) {
-                const std::optional<quint64> max = parseSizeValue(maxText);
-                if (!max) {
-                    return false;
-                }
-
-                out.max = *max;
-            }
-
-            if (out.min && out.max && *out.min > *out.max) {
-                return false;
-            }
-
-            return true;
+    if (expression.starts_with("<=")) {
+        const std::optional<quint64> value = parseSizeValue(expression.substr(2));
+        if (!value) {
+            return false;
         }
 
-        if (expression.starts_with(">=")) {
-            const std::optional<quint64> value = parseSizeValue(expression.substr(2));
-            if (!value) {
-                return false;
-            }
+        out = {};
+        out.max = *value;
+        return true;
+    }
 
-            out = {};
-            out.min = *value;
-            return true;
+    if (expression.starts_with('>')) {
+        const std::optional<quint64> value = parseSizeValue(expression.substr(1));
+        if (!value || *value == std::numeric_limits<quint64>::max()) {
+            return false;
         }
 
-        if (expression.starts_with("<=")) {
-            const std::optional<quint64> value = parseSizeValue(expression.substr(2));
-            if (!value) {
-                return false;
-            }
+        out = {};
+        out.min = *value + 1;
+        return true;
+    }
 
-            out = {};
-            out.max = *value;
-            return true;
+    if (expression.starts_with('<')) {
+        const std::optional<quint64> value = parseSizeValue(expression.substr(1));
+        if (!value || *value == 0) {
+            return false;
         }
 
-        if (expression.starts_with('>')) {
-            const std::optional<quint64> value = parseSizeValue(expression.substr(1));
-            if (!value || *value == std::numeric_limits<quint64>::max()) {
-                return false;
-            }
+        out = {};
+        out.max = *value - 1;
+        return true;
+    }
 
-            out = {};
-            out.min = *value + 1;
-            return true;
-        }
-
-        if (expression.starts_with('<')) {
-            const std::optional<quint64> value = parseSizeValue(expression.substr(1));
-            if (!value || *value == 0) {
-                return false;
-            }
-
-            out = {};
-            out.max = *value - 1;
-            return true;
-        }
-
-        if (expression.starts_with('=')) {
-            const std::optional<quint64> exact = parseSizeValue(expression.substr(1));
-            if (!exact) {
-                return false;
-            }
-
-            out = {};
-            out.min = *exact;
-            out.max = *exact;
-            return true;
-        }
-
-        const std::optional<quint64> exact = parseSizeValue(expression);
+    if (expression.starts_with('=')) {
+        const std::optional<quint64> exact = parseSizeValue(expression.substr(1));
         if (!exact) {
             return false;
         }
@@ -625,7117 +1694,378 @@ namespace {
         return true;
     }
 
-    std::optional<qint64> localStartOfDaySecs(const QDate& date)
-    {
-        if (!date.isValid()) {
-            return std::nullopt;
-        }
-
-        const QDateTime startOfDay = date.startOfDay();
-        if (!startOfDay.isValid()) {
-            return std::nullopt;
-        }
-
-        return startOfDay.toSecsSinceEpoch();
+    const std::optional<quint64> exact = parseSizeValue(expression);
+    if (!exact) {
+        return false;
     }
 
-    bool parseIsoDateDayRange(
-        std::string_view text,
-        qint64& startInclusive,
-        qint64& endExclusive
-    ) {
-        const QDate date = QDate::fromString(
-            QString::fromLatin1(text.data(), static_cast<qsizetype>(text.size())),
-            Qt::ISODate
-        );
+    out = {};
+    out.min = *exact;
+    out.max = *exact;
+    auto unitAt = expression.find_first_not_of("0123456789.");
+    if (unitAt != std::string_view::npos) {
+        auto unit = expression.substr(unitAt);
+        auto multiplier = parseSizeValue(std::string("1")+std::string(unit));
+        auto dot = expression.substr(0,unitAt).find('.');
+        double scale = dot == std::string_view::npos ? 1 : std::pow(10.0,unitAt-dot-1);
+        if (multiplier) {
+            auto width = static_cast<quint64>(std::ceil(*multiplier/scale));
+            if (width > 1 && *exact <= std::numeric_limits<quint64>::max()-(width-1)) out.max = *exact+width-1;
+        }
+    }
+    return true;
+}
 
-        if (!date.isValid()) {
+std::optional<qint64> localStartOfDaySecs(const QDate &date) {
+    if (!date.isValid()) {
+        return std::nullopt;
+    }
+
+    const QDateTime startOfDay = date.startOfDay();
+    if (!startOfDay.isValid()) {
+        return std::nullopt;
+    }
+
+    return startOfDay.toSecsSinceEpoch();
+}
+
+bool parseIsoDateDayRange(std::string_view text, qint64 &startInclusive, qint64 &endExclusive) {
+    auto string = QString::fromLatin1(text.data(), static_cast<qsizetype>(text.size()));
+    if (text.find('T') != std::string_view::npos || text.find('t') != std::string_view::npos) {
+        auto datetime = QDateTime::fromString(string,Qt::ISODate);
+        if (!datetime.isValid()) return false;
+        startInclusive = datetime.toSecsSinceEpoch(); endExclusive = startInclusive+1; return true;
+    }
+    if (text.size() == 4 || text.size() == 7) {
+        auto date = QDate::fromString(string+(text.size() == 4 ? "-01-01" : "-01"),Qt::ISODate);
+        auto start = localStartOfDaySecs(date), end = localStartOfDaySecs(text.size() == 4 ? date.addYears(1) : date.addMonths(1));
+        if (!start || !end) return false;
+        startInclusive = *start; endExclusive = *end; return true;
+    }
+    const QDate date = QDate::fromString(string, Qt::ISODate);
+
+    if (!date.isValid()) {
+        return false;
+    }
+
+    const std::optional<qint64> start = localStartOfDaySecs(date);
+    const std::optional<qint64> end = localStartOfDaySecs(date.addDays(1));
+
+    if (!start || !end) {
+        return false;
+    }
+
+    startInclusive = *start;
+    endExclusive = *end;
+    return true;
+}
+
+bool parseModifiedFilter(std::string_view expression,
+                         IndexController::ParsedSearchQuery::Int64HalfOpenRange &out) {
+    if (expression.empty()) {
+        return false;
+    }
+
+    if (expression.starts_with(">=") || expression.starts_with("<=") || expression.starts_with('>') || expression.starts_with('<') || expression.starts_with('=')) {
+        auto length = expression.size() > 1 && expression[1] == '=' ? 2u : 1u;
+        IndexController::ParsedSearchQuery::Int64HalfOpenRange value;
+        // A comparison takes one date value, not a range ("dm:>2024..").
+        if (expression.substr(length).find("..") != std::string_view::npos ||
+            !parseModifiedFilter(expression.substr(length),value)) return false;
+        out = {};
+        if (expression.starts_with(">=")) out.minInclusive = value.minInclusive;
+        else if (expression.starts_with("<=")) out.maxExclusive = value.maxExclusive;
+        else if (expression.starts_with('>')) out.minInclusive = value.maxExclusive;
+        else if (expression.starts_with('<')) out.maxExclusive = value.minInclusive;
+        else out = value;
+        return true;
+    }
+
+    // Ranges first: "2024-01-01..today" must not be read as a count of days.
+    if (const std::optional<std::size_t> rangePos = rangeSeparatorPosForModifiedFilter(expression)) {
+        const std::size_t separatorLength = expression.substr(*rangePos).starts_with("..") ? 2 : 1;
+
+        const std::string_view minText = expression.substr(0, *rangePos);
+        const std::string_view maxText = expression.substr(*rangePos + separatorLength);
+
+        if (minText.empty() && maxText.empty()) {
             return false;
         }
 
-        const std::optional<qint64> start = localStartOfDaySecs(date);
-        const std::optional<qint64> end = localStartOfDaySecs(date.addDays(1));
+        out = {};
+
+        // Each side is one date value (ISO date or keyword such as lastweek),
+        // never another comparison or range.
+        auto side = [](std::string_view text, IndexController::ParsedSearchQuery::Int64HalfOpenRange &value) {
+            if (text.find_first_of("<>=") != std::string_view::npos || text.find("..") != std::string_view::npos)
+                return false;
+            qint64 start = 0, end = 0;
+            if (parseIsoDateDayRange(text, start, end)) {
+                value.minInclusive = start;
+                value.maxExclusive = end;
+                return true;
+            }
+            return parseModifiedFilter(text, value) && value.minInclusive && value.maxExclusive;
+        };
+
+        if (!minText.empty()) {
+            IndexController::ParsedSearchQuery::Int64HalfOpenRange value;
+            if (!side(minText, value)) {
+                return false;
+            }
+
+            out.minInclusive = value.minInclusive;
+        }
+
+        if (!maxText.empty()) {
+            IndexController::ParsedSearchQuery::Int64HalfOpenRange value;
+            if (!side(maxText, value)) {
+                return false;
+            }
+
+            out.maxExclusive = value.maxExclusive;
+        }
+
+        if (out.minInclusive && out.maxExclusive && *out.minInclusive >= *out.maxExclusive) {
+            return false;
+        }
+
+        return true;
+    }
+
+    const QDate today = QDate::currentDate();
+
+    if (expression == "today") {
+        const std::optional<qint64> start = localStartOfDaySecs(today);
+        const std::optional<qint64> end = localStartOfDaySecs(today.addDays(1));
 
         if (!start || !end) {
             return false;
         }
 
-        startInclusive = *start;
-        endExclusive = *end;
+        out = {};
+        out.minInclusive = *start;
+        out.maxExclusive = *end;
         return true;
     }
 
-    bool parseModifiedFilter(
-        std::string_view expression,
-        IndexController::ParsedSearchQuery::Int64HalfOpenRange& out
-    ) {
-        if (expression.empty()) {
-            return false;
-        }
+    if (expression == "yesterday") {
+        const QDate yesterday = today.addDays(-1);
+        const std::optional<qint64> start = localStartOfDaySecs(yesterday);
+        const std::optional<qint64> end = localStartOfDaySecs(today);
 
-        const QDate today = QDate::currentDate();
-
-        if (expression == "today") {
-            const std::optional<qint64> start = localStartOfDaySecs(today);
-            const std::optional<qint64> end = localStartOfDaySecs(today.addDays(1));
-
-            if (!start || !end) {
-                return false;
-            }
-
-            out = {};
-            out.minInclusive = *start;
-            out.maxExclusive = *end;
-            return true;
-        }
-
-        if (expression == "yesterday") {
-            const QDate yesterday = today.addDays(-1);
-            const std::optional<qint64> start = localStartOfDaySecs(yesterday);
-            const std::optional<qint64> end = localStartOfDaySecs(today);
-
-            if (!start || !end) {
-                return false;
-            }
-
-            out = {};
-            out.minInclusive = *start;
-            out.maxExclusive = *end;
-            return true;
-        }
-
-        if (expression.size() >= 2 && expression.back() == 'h') {
-            quint64 hours = 0;
-            if (!parseUnsignedDecimal(expression.substr(0, expression.size() - 1), hours) ||
-                hours > static_cast<quint64>(std::numeric_limits<int>::max())) {
-                return false;
-            }
-
-            const qint64 now = QDateTime::currentSecsSinceEpoch();
-            const qint64 seconds = static_cast<qint64>(hours) * 3600;
-
-            out = {};
-            out.minInclusive = now - seconds;
-            // Timestamps have second precision; include the current second.
-            out.maxExclusive = now + 1;
-            return true;
-        }
-
-        if (expression.size() >= 2 && expression.back() == 'd') {
-            quint64 days = 0;
-            if (!parseUnsignedDecimal(expression.substr(0, expression.size() - 1), days) ||
-                days > static_cast<quint64>(std::numeric_limits<int>::max())) {
-                return false;
-            }
-
-            const std::optional<qint64> start =
-                localStartOfDaySecs(today.addDays(-static_cast<int>(days)));
-
-            if (!start) {
-                return false;
-            }
-
-            out = {};
-            out.minInclusive = *start;
-            out.maxExclusive = QDateTime::currentSecsSinceEpoch() + 1;
-            return true;
-        }
-
-        if (const std::optional<std::size_t> rangePos =
-                rangeSeparatorPosForModifiedFilter(expression)) {
-            const std::size_t separatorLength =
-                expression.substr(*rangePos).starts_with("..") ? 2 : 1;
-
-            const std::string_view minText = expression.substr(0, *rangePos);
-            const std::string_view maxText = expression.substr(*rangePos + separatorLength);
-
-            if (minText.empty() && maxText.empty()) {
-                return false;
-            }
-
-            out = {};
-
-            if (!minText.empty()) {
-                qint64 start = 0;
-                qint64 ignoredEnd = 0;
-
-                if (!parseIsoDateDayRange(minText, start, ignoredEnd)) {
-                    return false;
-                }
-
-                out.minInclusive = start;
-            }
-
-            if (!maxText.empty()) {
-                qint64 ignoredStart = 0;
-                qint64 end = 0;
-
-                if (!parseIsoDateDayRange(maxText, ignoredStart, end)) {
-                    return false;
-                }
-
-                out.maxExclusive = end;
-            }
-
-            if (out.minInclusive &&
-                out.maxExclusive &&
-                *out.minInclusive >= *out.maxExclusive) {
-                return false;
-            }
-
-            return true;
-        }
-
-        qint64 start = 0;
-        qint64 end = 0;
-
-        if (!parseIsoDateDayRange(expression, start, end)) {
+        if (!start || !end) {
             return false;
         }
 
         out = {};
-        out.minInclusive = start;
-        out.maxExclusive = end;
+        out.minInclusive = *start;
+        out.maxExclusive = *end;
         return true;
     }
 
-    bool recordMatchesStructuredFilters(
-        const FileRecord& record,
-        const IndexController::ParsedSearchQuery& parsedQuery
-    ) {
-        if (parsedQuery.invalidStructuredFilter) {
-            return false;
-        }
-
-        if (!parsedQuery.sizeFilters.empty()) {
-            // Kerything displays directories as "<DIR>" instead of a byte size,
-            // so size filters should apply to files only.
-            if ((record.flags & FileRecord_IsDir) != 0) {
-                return false;
-            }
-
-            for (const auto& filter : parsedQuery.sizeFilters) {
-                if (filter.min && record.size < *filter.min) {
-                    return false;
-                }
-
-                if (filter.max && record.size > *filter.max) {
-                    return false;
-                }
-            }
-        }
-
-        for (const auto& filter : parsedQuery.modifiedTimeFilters) {
-            if (filter.minInclusive && record.modificationTime < *filter.minInclusive) {
-                return false;
-            }
-
-            if (filter.maxExclusive && record.modificationTime >= *filter.maxExclusive) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    uint32_t makeTrigram(std::string_view text, std::size_t offset)
+    // Calendar periods. Weeks start on Monday (QDate::dayOfWeek() == 1), the
+    // ISO 8601 week Qt uses regardless of locale.
     {
-        return (static_cast<uint32_t>(static_cast<unsigned char>(text[offset])) << 16) |
-               (static_cast<uint32_t>(static_cast<unsigned char>(text[offset + 1])) << 8) |
-               static_cast<uint32_t>(static_cast<unsigned char>(text[offset + 2]));
-    }
-
-    uint32_t makeBigram(std::string_view text, std::size_t offset)
-    {
-        return (static_cast<uint32_t>(static_cast<unsigned char>(text[offset])) << 8) |
-               static_cast<uint32_t>(static_cast<unsigned char>(text[offset + 1]));
-    }
-
-    std::string regexPatternFromParsedQuery(
-        const IndexController::ParsedSearchQuery& parsedQuery
-    ) {
-        std::string regexPattern;
-
-        for (std::size_t i = 0; i < parsedQuery.keywords.size(); ++i) {
-            if (i != 0) {
-                regexPattern += ' ';
-            }
-
-            regexPattern += parsedQuery.keywords[i];
-        }
-
-        return regexPattern;
-    }
-
-    std::string searchQueryForPlainRegexLiteralFastPath(
-        const IndexController::ParsedSearchQuery& parsedQuery,
-        std::string_view literal
-    ) {
-        std::string query(literal);
-
-        if (!parsedQuery.extensions.empty()) {
-            if (!query.empty()) {
-                query += ' ';
-            }
-
-            query += "ext:";
-
-            bool firstExtension = true;
-            for (const std::string& extension : parsedQuery.extensions) {
-                if (!firstExtension) {
-                    query += ';';
-                }
-
-                query += extension;
-                firstExtension = false;
-            }
-        }
-
-        if (parsedQuery.filesOnly) {
-            if (!query.empty()) {
-                query += ' ';
-            }
-
-            query += "file:";
-        }
-
-        if (parsedQuery.foldersOnly) {
-            if (!query.empty()) {
-                query += ' ';
-            }
-
-            query += "folder:";
-        }
-
-        return query;
-    }
-
-    re2::RE2::Options kerythingRegexOptions(
-        const IndexController::SearchOptions& searchOptions
-    ) {
-        re2::RE2::Options options;
-        options.set_log_errors(false);
-        options.set_never_nl(true);
-        options.set_case_sensitive(searchOptions.matchCase);
-        return options;
-    }
-
-    bool regexMetaCharacterCanMakePreviousOptional(char c) noexcept
-    {
-        return c == '*' || c == '?' || c == '{';
-    }
-
-    bool regexOperatorBreaksMandatoryLiteralRun(char c) noexcept
-    {
-        switch (c) {
-            case '.':
-            case '^':
-            case '$':
-            case '|':
-            case '(':
-            case ')':
-            case '[':
-            case ']':
-            case '+':
-            case '*':
-            case '?':
-            case '{':
-            case '}':
-                return true;
-
-            default:
-                return false;
-        }
-    }
-
-    bool escapedRegexCharIsLiteral(char c) noexcept
-    {
-        switch (c) {
-            case '.':
-            case '\\':
-            case '+':
-            case '*':
-            case '?':
-            case '^':
-            case '$':
-            case '(':
-            case ')':
-            case '[':
-            case ']':
-            case '{':
-            case '}':
-            case '|':
-            case '-':
-                return true;
-
-            default:
-                return false;
-        }
-    }
-
-    std::optional<std::string> plainRegexLiteralText(std::string_view pattern)
-    {
-        std::string literal;
-        literal.reserve(pattern.size());
-
-        for (std::size_t i = 0; i < pattern.size(); ++i) {
-            const char c = pattern[i];
-
-            if (c == '\\') {
-                if (i + 1 >= pattern.size()) {
-                    return std::nullopt;
-                }
-
-                const char escaped = pattern[++i];
-
-                /*
-                 * Escaped regex operators are still literal text, e.g. "\.txt"
-                 * means ".txt". Escapes such as "\d", "\w", "\s", "\p{...}",
-                 * and "\x.." are not plain literal text, so keep them on the
-                 * RE2 path.
-                 */
-                if (!escapedRegexCharIsLiteral(escaped)) {
-                    return std::nullopt;
-                }
-
-                literal.push_back(escaped);
-                continue;
-            }
-
-            if (regexOperatorBreaksMandatoryLiteralRun(c)) {
-                return std::nullopt;
-            }
-
-            literal.push_back(c);
-        }
-
-        return literal;
-    }
-
-    std::vector<std::string> extractConservativeRegexLiteralRuns(std::string_view pattern)
-    {
-        std::vector<std::string> runs;
-        std::string current;
-        bool disableLiteralPrefilter = false;
-
-        auto flush = [&]() {
-            if (current.size() >= 2) {
-                runs.push_back(std::move(current));
-            }
-
-            current.clear();
-        };
-
-        auto skipCharacterClass = [&](std::size_t& i) {
-            bool escaped = false;
-
-            while (++i < pattern.size()) {
-                const char classChar = pattern[i];
-
-                if (escaped) {
-                    escaped = false;
-                    continue;
-                }
-
-                if (classChar == '\\') {
-                    escaped = true;
-                    continue;
-                }
-
-                if (classChar == ']') {
-                    break;
-                }
-            }
-        };
-
-        auto skipRegexGroup = [&](std::size_t& i) {
-            int depth = 1;
-            bool escaped = false;
-            bool inCharacterClass = false;
-
-            while (++i < pattern.size()) {
-                const char groupChar = pattern[i];
-
-                if (escaped) {
-                    escaped = false;
-                    continue;
-                }
-
-                if (groupChar == '\\') {
-                    escaped = true;
-                    continue;
-                }
-
-                if (inCharacterClass) {
-                    if (groupChar == ']') {
-                        inCharacterClass = false;
-                    }
-
-                    continue;
-                }
-
-                if (groupChar == '[') {
-                    inCharacterClass = true;
-                    continue;
-                }
-
-                if (groupChar == '(') {
-                    ++depth;
-                    continue;
-                }
-
-                if (groupChar == ')') {
-                    --depth;
-
-                    if (depth == 0) {
-                        break;
-                    }
-                }
-            }
-        };
-
-        for (std::size_t i = 0; i < pattern.size(); ++i) {
-            const char c = pattern[i];
-
-            if (c == '|') {
-                /*
-                 * Alternation makes surrounding literal runs branch-specific
-                 * unless a full regex analysis proves otherwise. This extractor
-                 * is intentionally conservative: if a literal is not mandatory
-                 * for every possible match, it must not be used as a prefilter.
-                 */
-                disableLiteralPrefilter = true;
-                break;
-            }
-
-            if (c == '[') {
-                /*
-                 * Character classes are alternatives, not literal text.
-                 * For example, [0-2] must not contribute the literal "0-2"
-                 * to the n-gram prefilter. Skip over the class so regex
-                 * metacharacters inside it are not handled as top-level syntax.
-                 */
-                flush();
-                skipCharacterClass(i);
-                continue;
-            }
-
-            if (c == '(') {
-                /*
-                 * Groups can contain alternation, captures, optional constructs,
-                 * and quantifiers applied after the closing ')'. Rather than try
-                 * to prove which literals inside the group are mandatory, skip
-                 * the group and continue collecting literals that occur outside it.
-                 *
-                 * This preserves useful safe literals in patterns such as:
-                 *
-                 *   (abc|def)xyz     => xyz
-                 *   foo(bar)?baz     => foo, baz
-                 *   foo(?:bar|baz)$  => foo
-                 */
-                flush();
-                skipRegexGroup(i);
-                continue;
-            }
-
-            if (c == '\\') {
-                if (i + 1 >= pattern.size()) {
-                    flush();
-                    break;
-                }
-
-                const char escaped = pattern[++i];
-
-                if (escapedRegexCharIsLiteral(escaped)) {
-                    current.push_back(escaped);
-                } else {
-                    // Classes like \d, \w, and \s are not fixed literals.
-                    flush();
-                }
-
-                continue;
-            }
-
-            if (regexMetaCharacterCanMakePreviousOptional(c)) {
-                // Avoid treating a literal before *, ?, or {m,n} as mandatory.
-                if (!current.empty()) {
-                    current.pop_back();
-                }
-
-                flush();
-
-                if (c == '{') {
-                    while (i < pattern.size() && pattern[i] != '}') {
-                        ++i;
-                    }
-                }
-
-                continue;
-            }
-
-            if (regexOperatorBreaksMandatoryLiteralRun(c)) {
-                flush();
-                continue;
-            }
-
-            current.push_back(c);
-        }
-
-        if (disableLiteralPrefilter) {
-            return {};
-        }
-
-        flush();
-
-        std::sort(
-            runs.begin(),
-            runs.end(),
-            [](const std::string& lhs, const std::string& rhs) {
-                if (lhs.size() != rhs.size()) {
-                    return lhs.size() > rhs.size();
-                }
-
-                return lhs < rhs;
-            }
-        );
-
-        runs.erase(
-            std::unique(runs.begin(), runs.end()),
-            runs.end()
-        );
-
-        static constexpr std::size_t MaxLiteralRunsForPrefilter = 4;
-        if (runs.size() > MaxLiteralRunsForPrefilter) {
-            runs.resize(MaxLiteralRunsForPrefilter);
-        }
-
-        return runs;
-    }
-
-    bool isRegexLiteralExtensionCharacter(unsigned char c) noexcept
-    {
-        return std::isalnum(c) || c == '_' || c == '-' || c == '+';
-    }
-
-    /*
-     * Regex-derived extension filters are only safe when the extension suffix is
-     * mandatory for every possible match. A pattern such as:
-     *
-     *   foo|bar\.txt$
-     *
-     * must not be prefiltered to .txt files, because the "foo" branch can match
-     * other extensions. Use this lightweight check to reject that common unsafe
-     * shape before applying the final-extension optimization.
-     */
-    bool hasTopLevelRegexAlternation(std::string_view pattern)
-    {
-        int groupDepth = 0;
-        bool escaped = false;
-        bool inCharacterClass = false;
-
-        for (const char c : pattern) {
-            if (escaped) {
-                escaped = false;
-                continue;
-            }
-
-            if (c == '\\') {
-                escaped = true;
-                continue;
-            }
-
-            if (inCharacterClass) {
-                if (c == ']') {
-                    inCharacterClass = false;
-                }
-
-                continue;
-            }
-
-            if (c == '[') {
-                inCharacterClass = true;
-                continue;
-            }
-
-            if (c == '(') {
-                ++groupDepth;
-                continue;
-            }
-
-            if (c == ')' && groupDepth > 0) {
-                --groupDepth;
-                continue;
-            }
-
-            if (c == '|' && groupDepth == 0) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    bool hasUnescapedTrailingRegexEndAnchor(std::string_view pattern)
-    {
-        if (pattern.empty() || pattern.back() != '$') {
-            return false;
-        }
-
-        std::size_t backslashCount = 0;
-        std::size_t pos = pattern.size() - 1;
-
-        while (pos > 0 && pattern[pos - 1] == '\\') {
-            ++backslashCount;
-            --pos;
-        }
-
-        return backslashCount % 2 == 0;
-    }
-
-    std::optional<IndexController::ExtensionSet> extractRegexFinalExtensionAlternation(
-        std::string_view pattern
-    ) {
-        if (hasTopLevelRegexAlternation(pattern)) {
-            return std::nullopt;
-        }
-
-        if (!hasUnescapedTrailingRegexEndAnchor(pattern)) {
-            return std::nullopt;
-        }
-
-        std::optional<IndexController::ExtensionSet> result;
-
-        for (std::size_t i = 0; i + 2 < pattern.size(); ++i) {
-            if (pattern[i] != '\\' || pattern[i + 1] != '.' || pattern[i + 2] != '(') {
-                continue;
-            }
-
-            std::size_t pos = i + 3;
-
-            if (pos + 1 < pattern.size() &&
-                pattern[pos] == '?' &&
-                pattern[pos + 1] == ':') {
-                pos += 2;
-            }
-
-            std::vector<std::string> extensions;
-            std::string current;
-            bool valid = true;
-
-            while (pos < pattern.size()) {
-                const char c = pattern[pos];
-
-                if (c == ')') {
-                    if (!current.empty()) {
-                        extensions.push_back(std::move(current));
-                        current.clear();
-                    }
-
-                    ++pos;
-                    break;
-                }
-
-                if (c == '|') {
-                    if (current.empty()) {
-                        valid = false;
-                        break;
-                    }
-
-                    extensions.push_back(std::move(current));
-                    current.clear();
-                    ++pos;
-                    continue;
-                }
-
-                if (c == '\\') {
-                    // Keep the first pass intentionally conservative. Escaped
-                    // characters inside the extension alternatives are unusual,
-                    // and treating them as unsupported avoids false prefilters.
-                    valid = false;
-                    break;
-                }
-
-                if (!isRegexLiteralExtensionCharacter(static_cast<unsigned char>(c))) {
-                    valid = false;
-                    break;
-                }
-
-                current.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-                ++pos;
-            }
-
-            if (!valid || extensions.empty()) {
-                continue;
-            }
-
-            while (pos < pattern.size() && pattern[pos] == '$') {
-                ++pos;
-            }
-
-            // Only use this optimization when the extension group is anchored at
-            // the end of the regex. Without a trailing '$', a pattern such as
-            // "\.jou" can still match "file.journal", so filtering to extension
-            // "jou" would incorrectly discard valid matches.
-            if (pos != pattern.size()) {
-                continue;
-            }
-
-            IndexController::ExtensionSet extensionSet;
-            extensionSet.reserve(extensions.size());
-
-            for (std::string& extension : extensions) {
-                extension = IndexController::normalizeExtensionToken(extension);
-
-                if (!extension.empty()) {
-                    extensionSet.insert(std::move(extension));
-                }
-            }
-
-            if (!extensionSet.empty()) {
-                result = std::move(extensionSet);
-            }
-        }
-
-        return result;
-    }
-
-    std::optional<IndexController::ExtensionSet> extractRegexFinalSimpleExtension(
-        std::string_view pattern
-    ) {
-        if (hasTopLevelRegexAlternation(pattern)) {
-            return std::nullopt;
-        }
-
-        if (!hasUnescapedTrailingRegexEndAnchor(pattern)) {
-            return std::nullopt;
-        }
-
-        std::size_t end = pattern.size();
-
-        while (end > 0 && pattern[end - 1] == '$') {
-            --end;
-        }
-
-        if (end < 4) {
-            return std::nullopt;
-        }
-
-        std::size_t dotPos = std::string_view::npos;
-
-        for (std::size_t i = 0; i + 1 < end; ++i) {
-            if (pattern[i] == '\\' && pattern[i + 1] == '.') {
-                dotPos = i;
-            }
-        }
-
-        if (dotPos == std::string_view::npos) {
-            return std::nullopt;
-        }
-
-        const std::size_t extensionStart = dotPos + 2;
-        if (extensionStart >= end) {
-            return std::nullopt;
-        }
-
-        std::string extension;
-        extension.reserve(end - extensionStart);
-
-        for (std::size_t i = extensionStart; i < end; ++i) {
-            const unsigned char c = static_cast<unsigned char>(pattern[i]);
-
-            if (!isRegexLiteralExtensionCharacter(c)) {
-                return std::nullopt;
-            }
-
-            extension.push_back(static_cast<char>(std::tolower(c)));
-        }
-
-        extension = IndexController::normalizeExtensionToken(extension);
-        if (extension.empty()) {
-            return std::nullopt;
-        }
-
-        IndexController::ExtensionSet extensionSet;
-        extensionSet.insert(std::move(extension));
-        return extensionSet;
-    }
-
-    std::vector<uint32_t> collectExtensionCandidates(
-        const IndexController::DeviceIndex& index,
-        const IndexController::ExtensionSet& extensions
-    ) {
-        std::vector<uint32_t> candidates;
-
-        if (extensions.empty()) {
-            return candidates;
-        }
-
-        std::size_t estimatedSize = 0;
-
-        for (const std::string& extension : extensions) {
-            const std::string_view indexedExtension =
-                indexedExtensionForFilterToken(extension);
-
-            if (indexedExtension.empty()) {
-                continue;
-            }
-
-            if (const std::vector<uint32_t>* records =
-                    index.recordIndicesForExtension(indexedExtension)) {
-                estimatedSize += records->size();
-            }
-        }
-
-        candidates.reserve(estimatedSize);
-
-        for (const std::string& extension : extensions) {
-            const std::string_view indexedExtension =
-                indexedExtensionForFilterToken(extension);
-
-            if (indexedExtension.empty()) {
-                continue;
-            }
-
-            const std::vector<uint32_t>* records =
-                index.recordIndicesForExtension(indexedExtension);
-
-            if (!records) {
-                continue;
-            }
-
-            candidates.insert(
-                candidates.end(),
-                records->begin(),
-                records->end()
-            );
-        }
-
-        std::sort(candidates.begin(), candidates.end());
-        candidates.erase(
-            std::unique(candidates.begin(), candidates.end()),
-            candidates.end()
-        );
-
-        return candidates;
-    }
-
-    std::size_t estimateExtensionCandidateCountBeforeDedup(
-        const IndexController::DeviceIndex& index,
-        const IndexController::ExtensionSet& extensions
-    ) {
-        std::size_t count = 0;
-
-        for (const std::string& extension : extensions) {
-            const std::string_view indexedExtension =
-                indexedExtensionForFilterToken(extension);
-
-            if (indexedExtension.empty()) {
-                continue;
-            }
-
-            if (const std::vector<uint32_t>* records =
-                    index.recordIndicesForExtension(indexedExtension)) {
-                count += records->size();
-            }
-        }
-
-        return count;
-    }
-
-    template <typename AppendResultFn>
-    void collectRecordsMatchingNonKeywordFilters(
-        const IndexController::DeviceIndex& index,
-        const IndexController::ExtensionSet& extensionFilter,
-        const IndexController::ParsedSearchQuery& parsedQuery,
-        bool foldersOnly,
-        bool filesOnly,
-        AppendResultFn&& appendResult
-    ) {
-        const bool hasExtensionFilter = !extensionFilter.empty();
-
-        // No indexed item can be both a file and a folder.
-        if (filesOnly && foldersOnly) {
-            return;
-        }
-
-        // Extension filters are file-only, so this combination can never match.
-        if (foldersOnly && hasExtensionFilter) {
-            return;
-        }
-
-        if (parsedQuery.invalidStructuredFilter) {
-            return;
-        }
-
-        auto appendIfMatches = [&](uint32_t recordIdx) {
-            if (recordIdx >= index.fileRecords.size()) {
-                return;
-            }
-
-            if (index.isDeletedRecord(recordIdx)) {
-                return;
-            }
-
-            const FileRecord& rec = index.fileRecords[recordIdx];
-            const bool isDirectory = (rec.flags & FileRecord_IsDir) != 0;
-
-            if (!recordMatchesStructuredFilters(rec, parsedQuery)) {
-                return;
-            }
-
-            if (foldersOnly && !isDirectory) {
-                return;
-            }
-
-            if (filesOnly && isDirectory) {
-                return;
-            }
-
-            // Extension filters apply to files only. Reject directories before
-            // touching the string pool or scanning the name for a final extension.
-            if (hasExtensionFilter && isDirectory) {
-                return;
-            }
-
-            if (rec.nameOffset + rec.nameLen > index.stringPool.size()) {
-                return;
-            }
-
-            if (hasExtensionFilter) {
-                const std::string_view lowercaseName =
-                    index.lowercaseRecordName(rec, recordIdx);
-
-                if (lowercaseName.empty()) {
-                    return;
-                }
-
-                if (!IndexController::matchesFileExtensionFilter(
-                        rec,
-                        lowercaseName,
-                        extensionFilter
-                    )) {
-                    return;
-                }
-            }
-
-            appendResult(index, recordIdx);
-        };
-
-        if (hasExtensionFilter) {
-            const std::vector<uint32_t> extensionCandidates =
-                collectExtensionCandidates(index, extensionFilter);
-
-            for (const uint32_t recordIdx : extensionCandidates) {
-                appendIfMatches(recordIdx);
-            }
-
-            return;
-        }
-
-        for (uint32_t recordIdx = 0;
-             recordIdx < static_cast<uint32_t>(index.fileRecords.size());
-             ++recordIdx) {
-            appendIfMatches(recordIdx);
-        }
-    }
-
-    void intersectSortedUniqueCandidates(
-        std::vector<uint32_t>& candidates,
-        const std::vector<uint32_t>& filter
-    ) {
-        std::vector<uint32_t> nextCandidates;
-        nextCandidates.reserve(std::min(candidates.size(), filter.size()));
-
-        std::set_intersection(
-            candidates.begin(),
-            candidates.end(),
-            filter.begin(),
-            filter.end(),
-            std::back_inserter(nextCandidates)
-        );
-
-        candidates = std::move(nextCandidates);
-    }
-
-    std::size_t trigramPostingCount(
-        const std::vector<IndexController::TrigramEntry>& index,
-        uint32_t trigram)
-    {
-        const auto range = std::equal_range(
-            index.begin(),
-            index.end(),
-            IndexController::TrigramEntry{trigram, 0},
-            [](const auto& a, const auto& b) {
-                return a.trigram < b.trigram;
-            }
-        );
-
-        return static_cast<std::size_t>(std::distance(range.first, range.second));
-    }
-
-    std::size_t trigramPostingCount(
-        const std::vector<IndexController::TrigramRange>& ranges,
-        uint32_t trigram)
-    {
-        const auto it = std::lower_bound(
-            ranges.begin(),
-            ranges.end(),
-            IndexController::TrigramRange{trigram, 0, 0},
-            [](const auto& a, const auto& b) {
-                return a.trigram < b.trigram;
-            }
-        );
-
-        if (it == ranges.end() || it->trigram != trigram) {
-            return 0;
-        }
-
-        return it->count;
-    }
-
-    std::vector<QueryTrigram> trigramsForLiteral(
-        const IndexController::DeviceIndex& index,
-        std::string_view literal
-    ) {
-        std::vector<QueryTrigram> trigrams;
-
-        if (literal.size() < 3) {
-            return trigrams;
-        }
-
-        trigrams.reserve(literal.size() - 2);
-
-        for (std::size_t i = 0; i <= literal.size() - 3; ++i) {
-            const uint32_t trigram = makeTrigram(literal, i);
-
-            trigrams.push_back({
-                trigram,
-                trigramPostingCount(index.trigramRanges, trigram) +
-                trigramPostingCount(index.liveDeltaFlatIndex, trigram)
-            });
-        }
-
-        std::sort(
-            trigrams.begin(),
-            trigrams.end(),
-            [](const QueryTrigram& lhs, const QueryTrigram& rhs) {
-                if (lhs.trigram != rhs.trigram) {
-                    return lhs.trigram < rhs.trigram;
-                }
-
-                return lhs.postingCount < rhs.postingCount;
-            }
-        );
-
-        trigrams.erase(
-            std::unique(
-                trigrams.begin(),
-                trigrams.end(),
-                [](const QueryTrigram& lhs, const QueryTrigram& rhs) {
-                    return lhs.trigram == rhs.trigram;
-                }
-            ),
-            trigrams.end()
-        );
-
-        for (QueryTrigram& queryTrigram : trigrams) {
-            queryTrigram.postingCount =
-                trigramPostingCount(index.trigramRanges, queryTrigram.trigram) +
-                trigramPostingCount(index.liveDeltaFlatIndex, queryTrigram.trigram);
-        }
-
-        std::sort(
-            trigrams.begin(),
-            trigrams.end(),
-            [](const QueryTrigram& lhs, const QueryTrigram& rhs) {
-                if (lhs.postingCount != rhs.postingCount) {
-                    return lhs.postingCount < rhs.postingCount;
-                }
-
-                return lhs.trigram < rhs.trigram;
-            }
-        );
-
-        return trigrams;
-    }
-
-    std::vector<QueryGram> gramsForKeyword(
-        const IndexController::DeviceIndex& index,
-        std::string_view keyword
-    ) {
-        std::vector<QueryGram> grams;
-
-        if (keyword.size() >= 3) {
-            grams.reserve(keyword.size() - 2);
-
-            for (std::size_t i = 0; i <= keyword.size() - 3; ++i) {
-                const uint32_t trigram = makeTrigram(keyword, i);
-
-                grams.push_back({
-                    QueryGramKind::Trigram,
-                    trigram,
-                    trigramPostingCount(index.trigramRanges, trigram) +
-                    trigramPostingCount(index.liveDeltaFlatIndex, trigram)
-                });
-            }
-        } else if (keyword.size() == 2) {
-            const uint32_t bigram = makeBigram(keyword, 0);
-
-            grams.push_back({
-                QueryGramKind::Bigram,
-                bigram,
-                trigramPostingCount(index.bigramRanges, bigram) +
-                trigramPostingCount(index.liveDeltaBigramFlatIndex, bigram)
-            });
-        }
-
-        std::sort(
-            grams.begin(),
-            grams.end(),
-            [](const QueryGram& lhs, const QueryGram& rhs) {
-                if (lhs.kind != rhs.kind) {
-                    return lhs.kind < rhs.kind;
-                }
-
-                if (lhs.gram != rhs.gram) {
-                    return lhs.gram < rhs.gram;
-                }
-
-                return lhs.postingCount < rhs.postingCount;
-            }
-        );
-
-        grams.erase(
-            std::unique(
-                grams.begin(),
-                grams.end(),
-                [](const QueryGram& lhs, const QueryGram& rhs) {
-                    return lhs.kind == rhs.kind && lhs.gram == rhs.gram;
-                }
-            ),
-            grams.end()
-        );
-
-        for (QueryGram& queryGram : grams) {
-            if (queryGram.kind == QueryGramKind::Bigram) {
-                queryGram.postingCount =
-                    trigramPostingCount(index.bigramRanges, queryGram.gram) +
-                    trigramPostingCount(index.liveDeltaBigramFlatIndex, queryGram.gram);
-            } else {
-                queryGram.postingCount =
-                    trigramPostingCount(index.trigramRanges, queryGram.gram) +
-                    trigramPostingCount(index.liveDeltaFlatIndex, queryGram.gram);
-            }
-        }
-
-        std::sort(
-            grams.begin(),
-            grams.end(),
-            [](const QueryGram& lhs, const QueryGram& rhs) {
-                if (lhs.postingCount != rhs.postingCount) {
-                    return lhs.postingCount < rhs.postingCount;
-                }
-
-                if (lhs.kind != rhs.kind) {
-                    return lhs.kind < rhs.kind;
-                }
-
-                return lhs.gram < rhs.gram;
-            }
-        );
-
-        return grams;
-    }
-
-    std::vector<CandidateSource> candidateSourcesForDevice(
-        const IndexController::DeviceIndex& index,
-        const std::vector<QueryKeyword>& queryKeywords,
-        const std::vector<QueryPhrase>& queryPhrases,
-        const IndexController::ExtensionSet& extensionFilter,
-        IndexController::SearchDiagnostics* diagnostics
-    ) {
-        std::vector<CandidateSource> sources;
-        std::size_t bestGramEstimate = std::numeric_limits<std::size_t>::max();
-
-        auto appendGramsForLiteral = [&](std::string_view literal) {
-            const std::vector<QueryGram> grams =
-                gramsForKeyword(index, literal);
-
-            sources.reserve(sources.size() + grams.size());
-
-            for (const QueryGram& gram : grams) {
-                bestGramEstimate = std::min(bestGramEstimate, gram.postingCount);
-
-                sources.push_back({
-                    gram.kind == QueryGramKind::Bigram
-                        ? CandidateSourceKind::Bigram
-                        : CandidateSourceKind::Trigram,
-                    gram.gram,
-                    gram.postingCount
-                });
-            }
-        };
-
-        for (const QueryKeyword& queryKeyword : queryKeywords) {
-            appendGramsForLiteral(queryKeyword.lowercaseText);
-        }
-
-        for (const QueryPhrase& queryPhrase : queryPhrases) {
-            appendGramsForLiteral(queryPhrase.lowercaseText);
-        }
-
-        if (!extensionFilter.empty()) {
-            const std::size_t extensionEstimate =
-                estimateExtensionCandidateCountBeforeDedup(index, extensionFilter);
-
-            /*
-             * Extension candidates have a higher materialization cost than a compact
-             * n-gram posting list because collecting them may need to concatenate and
-             * deduplicate large extension vectors. Use extension as a first-class
-             * candidate source only when it is absolutely small, or when it is close
-             * enough to the best n-gram estimate that ranking it can still pay off.
-             *
-             * If this skips the extension source, extension filtering still happens
-             * during refinement, so correctness is unchanged.
-             */
-            static constexpr std::size_t MaxAlwaysMaterializeExtensionCandidates = 100'000;
-            static constexpr std::size_t ExtensionVsGramRatioLimit = 2;
-
-            const bool noGramSource =
-                bestGramEstimate == std::numeric_limits<std::size_t>::max();
-
-            const bool shouldUseExtensionSource =
-                extensionEstimate == 0 ||
-                extensionEstimate <= MaxAlwaysMaterializeExtensionCandidates ||
-                noGramSource ||
-                extensionEstimate <= bestGramEstimate * ExtensionVsGramRatioLimit;
-
-            if (shouldUseExtensionSource) {
-                sources.push_back({
-                    CandidateSourceKind::Extension,
-                    0,
-                    extensionEstimate
-                });
-            } else if (diagnostics) {
-                ++diagnostics->extensionSourcesSkipped;
-                diagnostics->extensionSourceSkippedRawCandidateCount += extensionEstimate;
-            }
-        }
-
-        std::sort(
-            sources.begin(),
-            sources.end(),
-            [](const CandidateSource& lhs, const CandidateSource& rhs) {
-                if (lhs.kind != rhs.kind) {
-                    return lhs.kind < rhs.kind;
-                }
-
-                if (lhs.gram != rhs.gram) {
-                    return lhs.gram < rhs.gram;
-                }
-
-                return lhs.estimatedCount < rhs.estimatedCount;
-            }
-        );
-
-        sources.erase(
-            std::unique(
-                sources.begin(),
-                sources.end(),
-                [](const CandidateSource& lhs, const CandidateSource& rhs) {
-                    return lhs.kind == rhs.kind && lhs.gram == rhs.gram;
-                }
-            ),
-            sources.end()
-        );
-
-        std::sort(
-            sources.begin(),
-            sources.end(),
-            [](const CandidateSource& lhs, const CandidateSource& rhs) {
-                if (lhs.estimatedCount != rhs.estimatedCount) {
-                    return lhs.estimatedCount < rhs.estimatedCount;
-                }
-
-                if (lhs.kind != rhs.kind) {
-                    return lhs.kind < rhs.kind;
-                }
-
-                return lhs.gram < rhs.gram;
-            }
-        );
-
-        return sources;
-    }
-
-    bool intersectCandidateSetWithExtensionCandidates(
-        const IndexController::DeviceIndex& index,
-        const IndexController::ExtensionSet& extensionFilter,
-        std::vector<uint32_t>& candidates,
-        bool& firstSource,
-        IndexController::SearchDiagnostics* diagnostics
-    ) {
-        const std::size_t estimatedCount =
-            estimateExtensionCandidateCountBeforeDedup(index, extensionFilter);
-
-        if (diagnostics) {
-            diagnostics->hasExtensionFilter = true;
-            ++diagnostics->extensionSourcesUsed;
-            diagnostics->extensionSourceRawCandidateCount += estimatedCount;
-        }
-
-        if (estimatedCount == 0) {
-            candidates.clear();
-            return false;
-        }
-
-        std::vector<uint32_t> extensionCandidates =
-            collectExtensionCandidates(index, extensionFilter);
-
-        if (diagnostics) {
-            diagnostics->extensionSourceDedupCandidateCount += extensionCandidates.size();
-        }
-
-        if (extensionCandidates.empty()) {
-            candidates.clear();
-            return false;
-        }
-
-        if (firstSource) {
-            candidates = std::move(extensionCandidates);
-            firstSource = false;
-            return !candidates.empty();
-        }
-
-        intersectSortedUniqueCandidates(candidates, extensionCandidates);
-        return !candidates.empty();
-    }
-
-    bool intersectCandidateSetWithTrigram(
-        const IndexController::DeviceIndex& index,
-        uint32_t trigram,
-        std::size_t postingCount,
-        std::vector<uint32_t>& candidates,
-        bool& firstTrigram
-    ) {
-        if (postingCount == 0) {
-            candidates.clear();
-            return false;
-        }
-
-        const bool hasLiveDelta = !index.liveDeltaFlatIndex.empty();
-
-        if (firstTrigram) {
-            candidates.reserve(postingCount);
-
-            forEachRecordIdxForTrigram(
-                index.trigramRanges,
-                index.trigramPostings,
-                trigram,
-                [&](uint32_t recordIdx) {
-                    candidates.push_back(recordIdx);
-                }
-            );
-
-            if (hasLiveDelta) {
-                forEachRecordIdxForTrigram(
-                    index.liveDeltaFlatIndex,
-                    trigram,
-                    [&](uint32_t recordIdx) {
-                        candidates.push_back(recordIdx);
-                    }
-                );
-
-                std::sort(candidates.begin(), candidates.end());
-                candidates.erase(
-                    std::unique(candidates.begin(), candidates.end()),
-                    candidates.end()
-                );
-            }
-
-            firstTrigram = false;
-            return !candidates.empty();
-        }
-
-        std::vector<uint32_t> trigramRecordIndices;
-        trigramRecordIndices.reserve(postingCount);
-
-        forEachRecordIdxForTrigram(
-            index.trigramRanges,
-            index.trigramPostings,
-            trigram,
-            [&](uint32_t recordIdx) {
-                trigramRecordIndices.push_back(recordIdx);
-            }
-        );
-
-        if (hasLiveDelta) {
-            forEachRecordIdxForTrigram(
-                index.liveDeltaFlatIndex,
-                trigram,
-                [&](uint32_t recordIdx) {
-                    trigramRecordIndices.push_back(recordIdx);
-                }
-            );
-
-            std::sort(trigramRecordIndices.begin(), trigramRecordIndices.end());
-            trigramRecordIndices.erase(
-                std::unique(trigramRecordIndices.begin(), trigramRecordIndices.end()),
-                trigramRecordIndices.end()
-            );
-        }
-
-        intersectSortedUniqueCandidates(candidates, trigramRecordIndices);
-        return !candidates.empty();
-    }
-
-    bool intersectCandidateSetWithBigram(
-        const IndexController::DeviceIndex& index,
-        uint32_t bigram,
-        std::size_t postingCount,
-        std::vector<uint32_t>& candidates,
-        bool& firstGram
-    ) {
-        if (postingCount == 0) {
-            candidates.clear();
-            return false;
-        }
-
-        const bool hasLiveDelta = !index.liveDeltaBigramFlatIndex.empty();
-
-        if (firstGram) {
-            candidates.reserve(postingCount);
-
-            forEachRecordIdxForTrigram(
-                index.bigramRanges,
-                index.bigramPostings,
-                bigram,
-                [&](uint32_t recordIdx) {
-                    candidates.push_back(recordIdx);
-                }
-            );
-
-            if (hasLiveDelta) {
-                forEachRecordIdxForTrigram(
-                    index.liveDeltaBigramFlatIndex,
-                    bigram,
-                    [&](uint32_t recordIdx) {
-                        candidates.push_back(recordIdx);
-                    }
-                );
-
-                std::sort(candidates.begin(), candidates.end());
-                candidates.erase(
-                    std::unique(candidates.begin(), candidates.end()),
-                    candidates.end()
-                );
-            }
-
-            firstGram = false;
-            return !candidates.empty();
-        }
-
-        std::vector<uint32_t> bigramRecordIndices;
-        bigramRecordIndices.reserve(postingCount);
-
-        forEachRecordIdxForTrigram(
-            index.bigramRanges,
-            index.bigramPostings,
-            bigram,
-            [&](uint32_t recordIdx) {
-                bigramRecordIndices.push_back(recordIdx);
-            }
-        );
-
-        if (hasLiveDelta) {
-            forEachRecordIdxForTrigram(
-                index.liveDeltaBigramFlatIndex,
-                bigram,
-                [&](uint32_t recordIdx) {
-                    bigramRecordIndices.push_back(recordIdx);
-                }
-            );
-
-            std::sort(bigramRecordIndices.begin(), bigramRecordIndices.end());
-            bigramRecordIndices.erase(
-                std::unique(bigramRecordIndices.begin(), bigramRecordIndices.end()),
-                bigramRecordIndices.end()
-            );
-        }
-
-        intersectSortedUniqueCandidates(candidates, bigramRecordIndices);
-        return !candidates.empty();
-    }
-
-    bool intersectCandidateSetWithGram(
-        const IndexController::DeviceIndex& index,
-        const QueryGram& queryGram,
-        std::vector<uint32_t>& candidates,
-        bool& firstGram
-    ) {
-        if (queryGram.kind == QueryGramKind::Bigram) {
-            return intersectCandidateSetWithBigram(
-                index,
-                queryGram.gram,
-                queryGram.postingCount,
-                candidates,
-                firstGram
-            );
-        }
-
-        return intersectCandidateSetWithTrigram(
-            index,
-            queryGram.gram,
-            queryGram.postingCount,
-            candidates,
-            firstGram
-        );
-    }
-
-    bool intersectCandidateSetWithSource(
-        const IndexController::DeviceIndex& index,
-        const CandidateSource& source,
-        const IndexController::ExtensionSet& extensionFilter,
-        std::vector<uint32_t>& candidates,
-        bool& firstSource,
-        IndexController::SearchDiagnostics* diagnostics
-    ) {
-        switch (source.kind) {
-            case CandidateSourceKind::Bigram:
-                if (diagnostics) {
-                    ++diagnostics->bigramSourcesUsed;
-                }
-
-                return intersectCandidateSetWithBigram(
-                    index,
-                    source.gram,
-                    source.estimatedCount,
-                    candidates,
-                    firstSource
-                );
-
-            case CandidateSourceKind::Trigram:
-                if (diagnostics) {
-                    ++diagnostics->trigramSourcesUsed;
-                }
-
-                return intersectCandidateSetWithTrigram(
-                    index,
-                    source.gram,
-                    source.estimatedCount,
-                    candidates,
-                    firstSource
-                );
-
-            case CandidateSourceKind::Extension:
-                return intersectCandidateSetWithExtensionCandidates(
-                    index,
-                    extensionFilter,
-                    candidates,
-                    firstSource,
-                    diagnostics
-                );
-        }
-
-        candidates.clear();
-        return false;
-    }
-
-    // Overload using TrigramEntry
-    bool containsTrigram(
-        const std::vector<IndexController::TrigramEntry>& index,
-        uint32_t trigram)
-    {
-        const auto range = std::equal_range(
-            index.begin(),
-            index.end(),
-            IndexController::TrigramEntry{trigram, 0},
-            [](const auto& a, const auto& b) {
-                return a.trigram < b.trigram;
-            }
-        );
-
-        return range.first != range.second;
-    }
-
-    // Overload using compacted trigram index
-    bool containsTrigram(
-        const std::vector<IndexController::TrigramRange>& ranges,
-        uint32_t trigram)
-    {
-        const auto it = std::lower_bound(
-            ranges.begin(),
-            ranges.end(),
-            IndexController::TrigramRange{trigram, 0, 0},
-            [](const auto& a, const auto& b) {
-                return a.trigram < b.trigram;
-            }
-        );
-
-        return it != ranges.end() && it->trigram == trigram;
-    }
-
-    std::size_t totalDecodedTrigramPostingCount(
-        const std::vector<IndexController::TrigramRange>& ranges
-    ) {
-        std::size_t total = 0;
-
-        for (const IndexController::TrigramRange& range : ranges) {
-            total += range.count;
-        }
-
-        return total;
-    }
-
-    void buildCompactTrigramIndexFromSortedEntries(
-        const std::vector<IndexController::TrigramEntry>& sortedEntries,
-        std::vector<IndexController::TrigramRange>& ranges,
-        std::vector<uint8_t>& postings)
-    {
-        ranges.clear();
-        postings.clear();
-
-        if (sortedEntries.empty()) {
-            ranges.shrink_to_fit();
-            postings.shrink_to_fit();
-            return;
-        }
-
-        // Varint-delta encoded postings are usually much smaller than the raw
-        // uint32_t posting stream. Reserving the raw byte size prevents repeated
-        // reallocations during the first build while still allowing shrink_to_fit()
-        // to release the unused tail below.
-        postings.reserve(sortedEntries.size() * sizeof(uint32_t));
-
-        std::size_t i = 0;
-
-        while (i < sortedEntries.size()) {
-            const uint32_t trigram = sortedEntries[i].trigram;
-            const uint32_t offset = static_cast<uint32_t>(postings.size());
-
-            uint32_t count = 0;
-            uint32_t previousRecordIdx = 0;
-            bool firstPosting = true;
-
-            do {
-                appendCompressedPosting(
-                    postings,
-                    sortedEntries[i].recordIdx,
-                    previousRecordIdx,
-                    firstPosting
-                );
-
-                ++count;
-                ++i;
-            } while (i < sortedEntries.size() && sortedEntries[i].trigram == trigram);
-
-            ranges.push_back({
-                trigram,
-                offset,
-                count
-            });
-        }
-
-        ranges.shrink_to_fit();
-        postings.shrink_to_fit();
-    }
-
-    void buildCompactBigramIndexFromSortedEntries(
-        const std::vector<IndexController::BigramEntry>& sortedEntries,
-        std::vector<IndexController::BigramRange>& ranges,
-        std::vector<uint8_t>& postings)
-    {
-        buildCompactTrigramIndexFromSortedEntries(sortedEntries, ranges, postings);
-    }
-
-    RegexPrefilterPlan buildRegexPrefilterPlan(
-        std::string_view pattern,
-        std::string_view lowercasePattern
-    ) {
-        RegexPrefilterPlan plan;
-
-        /*
-         * This is intentionally conservative. Each fact stored in the plan must be
-         * mandatory for every possible match. RE2 remains the final source of truth
-         * during refinement.
-         *
-         * requiredLiterals are lowercased for index lookup and case-insensitive
-         * refinement. caseSensitiveRequiredLiterals preserve the user's original
-         * regex text for case-sensitive pre-RE2 refinement.
-         */
-        plan.requiredLiterals = extractConservativeRegexLiteralRuns(lowercasePattern);
-        plan.caseSensitiveRequiredLiterals = extractConservativeRegexLiteralRuns(pattern);
-
-        plan.requiredExtensions = extractRegexFinalExtensionAlternation(lowercasePattern);
-        if (!plan.requiredExtensions) {
-            plan.requiredExtensions = extractRegexFinalSimpleExtension(lowercasePattern);
-        }
-
-        return plan;
-    }
-
-    bool containsAllRequiredRegexLiterals(
-        std::string_view name,
-        const std::vector<std::string>& requiredLiterals
-    ) {
-        for (const std::string& literal : requiredLiterals) {
-            if (!IndexController::contains(name, literal)) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    std::vector<QueryGram> rarestGramsForRegexLiteral(
-        const IndexController::DeviceIndex& index,
-        std::string_view literal
-    ) {
-        std::vector<QueryGram> grams = gramsForKeyword(index, literal);
-
-        /*
-         * Every gram from a mandatory literal is also mandatory, so using all of
-         * them is correct. However, intersecting many common grams can cost more
-         * than simply refining a smaller candidate set with RE2. Keep only the
-         * rarest few grams per literal as a safe, high-value prefilter.
-         */
-        static constexpr std::size_t MaxRegexGramsPerLiteral = 4;
-
-        if (grams.size() > MaxRegexGramsPerLiteral) {
-            grams.resize(MaxRegexGramsPerLiteral);
-        }
-
-        return grams;
-    }
-
-    std::vector<RankedRegexSource> rankedRegexSourcesForDevice(
-        const IndexController::DeviceIndex& index,
-        const RegexPrefilterPlan& plan,
-        const EffectiveExtensionFilter& effectiveExtensionFilter
-    ) {
-        std::vector<RankedRegexSource> sources;
-
-        /*
-         * Explicit ext: filters and regex-derived extension filters have already
-         * been combined into effectiveExtensionFilter. Add that combined set as
-         * one ranked source so candidate generation only scans extension buckets
-         * that can survive all extension constraints.
-         */
-        if (effectiveExtensionFilter.hasFilter()) {
-            sources.push_back({
-                CandidateSource{
-                    CandidateSourceKind::Extension,
-                    0,
-                    estimateExtensionCandidateCountBeforeDedup(
-                        index,
-                        effectiveExtensionFilter.extensions
-                    )
-                },
-                {}
-            });
-        }
-
-        for (const std::string& literal : plan.requiredLiterals) {
-            const std::vector<QueryGram> grams =
-                rarestGramsForRegexLiteral(index, literal);
-
-            sources.reserve(sources.size() + grams.size());
-
-            for (const QueryGram& gram : grams) {
-                sources.push_back({
-                    CandidateSource{
-                        gram.kind == QueryGramKind::Bigram
-                            ? CandidateSourceKind::Bigram
-                            : CandidateSourceKind::Trigram,
-                        gram.gram,
-                        gram.postingCount
-                    },
-                    literal
-                });
-            }
-        }
-
-        std::sort(
-            sources.begin(),
-            sources.end(),
-            [](const RankedRegexSource& lhs, const RankedRegexSource& rhs) {
-                const CandidateSource& a = lhs.source;
-                const CandidateSource& b = rhs.source;
-
-                if (a.kind != b.kind) {
-                    return a.kind < b.kind;
-                }
-
-                if (a.gram != b.gram) {
-                    return a.gram < b.gram;
-                }
-
-                return a.estimatedCount < b.estimatedCount;
-            }
-        );
-
-        sources.erase(
-            std::unique(
-                sources.begin(),
-                sources.end(),
-                [](const RankedRegexSource& lhs, const RankedRegexSource& rhs) {
-                    return lhs.source.kind == rhs.source.kind &&
-                           lhs.source.gram == rhs.source.gram;
-                }
-            ),
-            sources.end()
-        );
-
-        std::sort(
-            sources.begin(),
-            sources.end(),
-            [](const RankedRegexSource& lhs, const RankedRegexSource& rhs) {
-                const CandidateSource& a = lhs.source;
-                const CandidateSource& b = rhs.source;
-
-                if (a.estimatedCount != b.estimatedCount) {
-                    return a.estimatedCount < b.estimatedCount;
-                }
-
-                if (a.kind != b.kind) {
-                    return a.kind < b.kind;
-                }
-
-                return a.gram < b.gram;
-            }
-        );
-
-        return sources;
-    }
-
-    bool intersectCandidateSetWithRegexSource(
-        const IndexController::DeviceIndex& index,
-        const RankedRegexSource& rankedSource,
-        const EffectiveExtensionFilter& effectiveExtensionFilter,
-        std::vector<uint32_t>& candidates,
-        bool& firstSource,
-        IndexController::SearchDiagnostics* diagnostics
-    ) {
-        const CandidateSource& source = rankedSource.source;
-
-        switch (source.kind) {
-            case CandidateSourceKind::Bigram:
-                if (diagnostics) {
-                    ++diagnostics->bigramSourcesUsed;
-                }
-
-                return intersectCandidateSetWithBigram(
-                    index,
-                    source.gram,
-                    source.estimatedCount,
-                    candidates,
-                    firstSource
-                );
-
-            case CandidateSourceKind::Trigram:
-                if (diagnostics) {
-                    ++diagnostics->trigramSourcesUsed;
-                }
-
-                return intersectCandidateSetWithTrigram(
-                    index,
-                    source.gram,
-                    source.estimatedCount,
-                    candidates,
-                    firstSource
-                );
-
-            case CandidateSourceKind::Extension:
-                if (!effectiveExtensionFilter.hasFilter()) {
-                    candidates.clear();
-                    return false;
-                }
-
-                return intersectCandidateSetWithExtensionCandidates(
-                    index,
-                    effectiveExtensionFilter.extensions,
-                    candidates,
-                    firstSource,
-                    diagnostics
-                );
-        }
-
-        candidates.clear();
-        return false;
-    }
-
-    std::vector<uint32_t> collectBestFallbackRegexCandidates(
-        const IndexController::DeviceIndex& index,
-        const EffectiveExtensionFilter& effectiveExtensionFilter,
-        IndexController::SearchDiagnostics* diagnostics
-    ) {
-        if (!effectiveExtensionFilter.hasFilter()) {
-            return {};
-        }
-
-        if (diagnostics) {
-            diagnostics->hasExtensionFilter = true;
-            ++diagnostics->extensionSourcesUsed;
-            diagnostics->extensionSourceRawCandidateCount +=
-                estimateExtensionCandidateCountBeforeDedup(
-                    index,
-                    effectiveExtensionFilter.extensions
-                );
-        }
-
-        std::vector<uint32_t> candidates =
-            collectExtensionCandidates(index, effectiveExtensionFilter.extensions);
-
-        if (diagnostics) {
-            diagnostics->extensionSourceDedupCandidateCount += candidates.size();
-            diagnostics->candidateCountBeforeRefine += candidates.size();
-        }
-
-        return candidates;
-    }
-
-    QByteArray liveEntryKey(quint64 parentInode, std::string_view name)
-    {
-        QByteArray key = QByteArray::number(static_cast<qulonglong>(parentInode));
-        key.append('\0');
-        key.append(name.data(), static_cast<qsizetype>(name.size()));
-        return key;
-    }
-
-    QByteArray liveEntryKey(quint64 parentInode, const QByteArray& name)
-    {
-        QByteArray key = QByteArray::number(static_cast<qulonglong>(parentInode));
-        key.append('\0');
-        key.append(name);
-        return key;
-    }
-
-    QByteArray namespacedLiveEntryKey(
-        quint64 parentFsNamespace,
-        quint64 parentInode,
-        std::string_view name)
-    {
-        QByteArray key = QByteArray::number(static_cast<qulonglong>(parentFsNamespace));
-        key.append('\0');
-        key.append(QByteArray::number(static_cast<qulonglong>(parentInode)));
-        key.append('\0');
-        key.append(name.data(), static_cast<qsizetype>(name.size()));
-        return key;
-    }
-
-    QByteArray namespacedLiveEntryKey(
-        quint64 parentFsNamespace,
-        quint64 parentInode,
-        const QByteArray& name)
-    {
-        QByteArray key = QByteArray::number(static_cast<qulonglong>(parentFsNamespace));
-        key.append('\0');
-        key.append(QByteArray::number(static_cast<qulonglong>(parentInode)));
-        key.append('\0');
-        key.append(name);
-        return key;
-    }
-
-    bool operationReferencesUnindexedNamespace(
-            const IndexController::DeviceIndex& device,
-            const LiveUpdateOperation& operation)
-    {
-        if (!device.hasFileRecordNamespaces()) {
-            return false;
-        }
-
-        auto namespaceIsMissing = [&device](quint64 fsNamespace) {
-            return fsNamespace != 0 &&
-                   !device.hasIndexedFsNamespace(fsNamespace);
-        };
-
-        switch (operation.kind) {
-            case LiveUpdateOperationKind::MetadataChanged:
-                return namespaceIsMissing(operation.fsNamespace);
-
-            case LiveUpdateOperationKind::Upsert:
-                return namespaceIsMissing(operation.fsNamespace) ||
-                       namespaceIsMissing(operation.parentFsNamespace);
-
-            case LiveUpdateOperationKind::DeleteEntry:
-                return namespaceIsMissing(operation.parentFsNamespace);
-
-            case LiveUpdateOperationKind::NeedsRescan:
-            case LiveUpdateOperationKind::Ignored:
-            default:
-                return false;
-        }
-    }
-
-    QString formatBytes(quint64 bytes)
-    {
-        static constexpr double KiB = 1024.0;
-        static constexpr double MiB = KiB * 1024.0;
-        static constexpr double GiB = MiB * 1024.0;
-
-        if (bytes >= static_cast<quint64>(GiB)) {
-            return QStringLiteral("%1 GiB").arg(bytes / GiB, 0, 'f', 2);
-        }
-
-        if (bytes >= static_cast<quint64>(MiB)) {
-            return QStringLiteral("%1 MiB").arg(bytes / MiB, 0, 'f', 2);
-        }
-
-        if (bytes >= static_cast<quint64>(KiB)) {
-            return QStringLiteral("%1 KiB").arg(bytes / KiB, 0, 'f', 2);
-        }
-
-        return QStringLiteral("%1 B").arg(bytes);
-    }
-
-    QString formatBytesPerItem(quint64 bytes, std::size_t count)
-    {
-        if (count == 0) {
-            return QStringLiteral("n/a");
-        }
-
-        const double bytesPerItem =
-            static_cast<double>(bytes) / static_cast<double>(count);
-
-        return QStringLiteral("%1 B").arg(bytesPerItem, 0, 'f', 2);
-    }
-
-    template <typename Vector>
-    quint64 vectorCapacityBytes(const Vector& vector)
-    {
-        using ValueType = typename Vector::value_type;
-        return static_cast<quint64>(vector.capacity()) * sizeof(ValueType);
-    }
-
-    struct LowercasePoolOpportunity {
-        std::size_t validRecords = 0;
-        std::size_t invalidStringRefs = 0;
-
-        std::size_t recordsWithAsciiUppercase = 0;
-        std::size_t recordsWithoutAsciiUppercase = 0;
-
-        std::size_t nameBytesWithAsciiUppercase = 0;
-        std::size_t nameBytesWithoutAsciiUppercase = 0;
-        std::size_t asciiUppercaseByteCount = 0;
-
-        [[nodiscard]] std::size_t sparseLowercasePoolBytes() const noexcept
-        {
-            return nameBytesWithAsciiUppercase;
-        }
-
-        [[nodiscard]] std::size_t totalNameBytes() const noexcept
-        {
-            return nameBytesWithAsciiUppercase + nameBytesWithoutAsciiUppercase;
-        }
-    };
-
-    struct TrigramDistributionStats {
-        std::size_t rangeCount = 0;
-        std::size_t postingCount = 0;
-
-        uint32_t minPostingListSize = 0;
-        uint32_t p50PostingListSize = 0;
-        uint32_t p90PostingListSize = 0;
-        uint32_t p95PostingListSize = 0;
-        uint32_t p99PostingListSize = 0;
-        uint32_t maxPostingListSize = 0;
-
-        std::size_t top10PostingEntries = 0;
-        std::size_t top100PostingEntries = 0;
-        std::size_t postingListsWithOneEntry = 0;
-        std::size_t postingListsWithAtLeast1024Entries = 0;
-        std::size_t postingListsWithAtLeast65536Entries = 0;
-
-        quint64 rawUint32PostingBytes = 0;
-        quint64 compressedPostingBytes = 0;
-        quint64 compressedPostingSavingBytes = 0;
-    };
-
-    struct CompressedTrigramValidationStats {
-        std::size_t rangesChecked = 0;
-        std::size_t invalidOffsets = 0;
-        std::size_t decodeFailures = 0;
-        std::size_t nonMonotonicLists = 0;
-        std::size_t outOfRangeRecordRefs = 0;
-        std::size_t trailingBytesInRanges = 0;
-    };
-
-    CompressedTrigramValidationStats validateCompressedTrigramIndex(
-        const std::vector<IndexController::TrigramRange>& ranges,
-        const std::vector<uint8_t>& postings,
-        std::size_t fileRecordCount)
-    {
-        CompressedTrigramValidationStats stats;
-        stats.rangesChecked = ranges.size();
-
-        for (std::size_t rangeIdx = 0; rangeIdx < ranges.size(); ++rangeIdx) {
-            const IndexController::TrigramRange& range = ranges[rangeIdx];
-
-            if (range.offset > postings.size()) {
-                ++stats.invalidOffsets;
-                ++stats.decodeFailures;
-                continue;
-            }
-
-            const std::size_t rangeEnd =
-                rangeIdx + 1 < ranges.size()
-                    ? static_cast<std::size_t>(ranges[rangeIdx + 1].offset)
-                    : postings.size();
-
-            if (rangeEnd < range.offset || rangeEnd > postings.size()) {
-                ++stats.invalidOffsets;
-                ++stats.decodeFailures;
-                continue;
-            }
-
-            std::size_t readOffset = range.offset;
-            uint32_t previousRecordIdx = 0;
-
-            for (uint32_t decodedCount = 0; decodedCount < range.count; ++decodedCount) {
-                uint32_t encodedValue = 0;
-
-                if (!readUnsignedVarint(
-                        postings,
-                        readOffset,
-                        rangeEnd,
-                        encodedValue
-                    )) {
-                    ++stats.decodeFailures;
-                    break;
-                }
-
-                const uint32_t recordIdx = decodedCount == 0
-                    ? encodedValue
-                    : previousRecordIdx + encodedValue;
-
-                if (decodedCount != 0 && recordIdx < previousRecordIdx) {
-                    ++stats.nonMonotonicLists;
-                }
-
-                if (recordIdx >= fileRecordCount) {
-                    ++stats.outOfRangeRecordRefs;
-                }
-
-                previousRecordIdx = recordIdx;
-            }
-
-            if (readOffset != rangeEnd) {
-                ++stats.trailingBytesInRanges;
-            }
-        }
-
-        return stats;
-    }
-
-    TrigramDistributionStats calculateTrigramDistributionStats(
-        const std::vector<IndexController::TrigramRange>& ranges,
-        const std::vector<uint8_t>& postings)
-    {
-        TrigramDistributionStats stats;
-        stats.rangeCount = ranges.size();
-        stats.compressedPostingBytes = postings.capacity();
-
-        if (ranges.empty()) {
-            return stats;
-        }
-
-        std::vector<uint32_t> counts;
-        counts.reserve(ranges.size());
-
-        for (const IndexController::TrigramRange& range : ranges) {
-            counts.push_back(range.count);
-            stats.postingCount += range.count;
-
-            if (range.count == 1) {
-                ++stats.postingListsWithOneEntry;
-            }
-
-            if (range.count >= 1024) {
-                ++stats.postingListsWithAtLeast1024Entries;
-            }
-
-            if (range.count >= 65536) {
-                ++stats.postingListsWithAtLeast65536Entries;
-            }
-        }
-
-        std::sort(counts.begin(), counts.end());
-
-        auto percentile = [&](double ratio) -> uint32_t {
-            if (counts.empty()) {
-                return 0;
-            }
-
-            const std::size_t index = std::min<std::size_t>(
-                counts.size() - 1,
-                static_cast<std::size_t>(
-                    static_cast<double>(counts.size() - 1) * ratio
-                )
-            );
-
-            return counts[index];
-        };
-
-        stats.minPostingListSize = counts.front();
-        stats.p50PostingListSize = percentile(0.50);
-        stats.p90PostingListSize = percentile(0.90);
-        stats.p95PostingListSize = percentile(0.95);
-        stats.p99PostingListSize = percentile(0.99);
-        stats.maxPostingListSize = counts.back();
-
-        for (std::size_t i = 0; i < counts.size() && i < 10; ++i) {
-            stats.top10PostingEntries += counts[counts.size() - 1 - i];
-        }
-
-        for (std::size_t i = 0; i < counts.size() && i < 100; ++i) {
-            stats.top100PostingEntries += counts[counts.size() - 1 - i];
-        }
-
-        stats.rawUint32PostingBytes =
-            static_cast<quint64>(stats.postingCount) * sizeof(uint32_t);
-
-        stats.compressedPostingSavingBytes =
-            stats.rawUint32PostingBytes > stats.compressedPostingBytes
-                ? stats.rawUint32PostingBytes - stats.compressedPostingBytes
-                : 0;
-
-        return stats;
-    }
-
-    struct FsIndexKeyWidthStats {
-        std::size_t liveRecordsChecked = 0;
-        std::size_t deletedRecordsSkipped = 0;
-        std::size_t recordsRequiringUInt64Refs = 0;
-
-        uint64_t maxFsIndex = 0;
-        uint64_t maxParentFsIndex = 0;
-
-        bool allLiveRefsFitUInt32 = true;
-        bool selectedStorageMatchesLiveRecords = true;
-    };
-
-    FsIndexKeyWidthStats calculateFsIndexKeyWidthStats(
-        const IndexController::DeviceIndex& device)
-    {
-        FsIndexKeyWidthStats stats;
-
-        for (uint32_t recordIdx = 0;
-             recordIdx < static_cast<uint32_t>(device.fileRecords.size());
-             ++recordIdx) {
-            if (device.isDeletedRecord(recordIdx)) {
-                ++stats.deletedRecordsSkipped;
-                continue;
-            }
-
-            ++stats.liveRecordsChecked;
-
-            const FileRecord& record = device.fileRecords[recordIdx];
-
-            stats.maxFsIndex = std::max<uint64_t>(
-                stats.maxFsIndex,
-                record.fsIndex
-            );
-
-            stats.maxParentFsIndex = std::max<uint64_t>(
-                stats.maxParentFsIndex,
-                record.parentFsIndex
-            );
-
-            if (!IndexController::DeviceIndex::fsIndexFitsUInt32(record.fsIndex) ||
-                !IndexController::DeviceIndex::fsIndexFitsUInt32(record.parentFsIndex)) {
-                ++stats.recordsRequiringUInt64Refs;
-                }
-             }
-
-        stats.allLiveRefsFitUInt32 =
-            stats.recordsRequiringUInt64Refs == 0;
-
-        stats.selectedStorageMatchesLiveRecords =
-            device.fsIndexRefStorage == IndexController::DeviceIndex::FsIndexRefStorage::UInt64 ||
-            stats.allLiveRefsFitUInt32;
-
-        return stats;
-    }
-
-    bool containsAsciiUppercase(std::string_view text, std::size_t* uppercaseByteCount = nullptr)
-    {
-        bool found = false;
-
-        for (const unsigned char c : text) {
-            if (c >= 'A' && c <= 'Z') {
-                found = true;
-
-                if (uppercaseByteCount) {
-                    ++(*uppercaseByteCount);
-                }
-            }
-        }
-
-        return found;
-    }
-
-    LowercasePoolOpportunity calculateLowercasePoolOpportunity(
-        const IndexController::DeviceIndex& device)
-    {
-        LowercasePoolOpportunity opportunity;
-
-        for (const FileRecord& record : device.fileRecords) {
-            if (record.nameOffset + record.nameLen > device.stringPool.size()) {
-                ++opportunity.invalidStringRefs;
-                continue;
-            }
-
-            ++opportunity.validRecords;
-
-            const std::string_view name(
-                &device.stringPool[record.nameOffset],
-                record.nameLen
-            );
-
-            std::size_t uppercaseByteCount = 0;
-            const bool hasAsciiUppercase =
-                containsAsciiUppercase(name, &uppercaseByteCount);
-
-            opportunity.asciiUppercaseByteCount += uppercaseByteCount;
-
-            if (hasAsciiUppercase) {
-                ++opportunity.recordsWithAsciiUppercase;
-                opportunity.nameBytesWithAsciiUppercase += record.nameLen;
-            } else {
-                ++opportunity.recordsWithoutAsciiUppercase;
-                opportunity.nameBytesWithoutAsciiUppercase += record.nameLen;
-            }
-        }
-
-        return opportunity;
-    }
-
-    template <typename Map>
-    quint64 approximateUnorderedMapBucketBytes(const Map& map)
-    {
-        return static_cast<quint64>(map.bucket_count()) * sizeof(void*);
-    }
-
-    template <typename Map>
-    quint64 approximateUnorderedMapNodePayloadBytes(const Map& map)
-    {
-        return static_cast<quint64>(map.size()) * sizeof(typename Map::value_type);
-    }
-
-    template <typename Map>
-    quint64 estimatedUnorderedMapNodeOverheadBytes(const Map& map, quint64 overheadPerNode)
-    {
-        return static_cast<quint64>(map.size()) * overheadPerNode;
-    }
-
-    template <typename Map>
-    void writeUnorderedMapOverheadEstimate(QTextStream& out, const Map& map, const QString& indent)
-    {
-        out << indent << "estimated node overhead only, assuming 16/24/32 bytes per node: "
-            << formatBytes(estimatedUnorderedMapNodeOverheadBytes(map, 16))
-            << " / "
-            << formatBytes(estimatedUnorderedMapNodeOverheadBytes(map, 24))
-            << " / "
-            << formatBytes(estimatedUnorderedMapNodeOverheadBytes(map, 32))
-            << '\n';
-
-        out << indent << "estimated payload + buckets + 24-byte node overhead: "
-            << formatBytes(
-                approximateUnorderedMapNodePayloadBytes(map) +
-                approximateUnorderedMapBucketBytes(map) +
-                estimatedUnorderedMapNodeOverheadBytes(map, 24)
-            )
-            << '\n';
-    }
-
-    QString allocatorMemoryText()
-    {
-        QString text;
-        QTextStream out(&text);
-
-        out << "Allocator memory:\n";
-
-#if defined(__GLIBC__)
-        const struct mallinfo2 info = mallinfo2();
-
-        out << "  glibc mallinfo2:\n";
-        out << "    arena: " << formatBytes(static_cast<quint64>(info.arena))
-            << " (non-mmapped heap space)\n";
-        out << "    ordblks: " << info.ordblks
-            << " (free chunks)\n";
-        out << "    hblks: " << info.hblks
-            << " (mmapped regions)\n";
-        out << "    hblkhd: " << formatBytes(static_cast<quint64>(info.hblkhd))
-            << " (mmapped region bytes)\n";
-        out << "    uordblks: " << formatBytes(static_cast<quint64>(info.uordblks))
-            << " (allocated bytes)\n";
-        out << "    fordblks: " << formatBytes(static_cast<quint64>(info.fordblks))
-            << " (free bytes retained by allocator)\n";
-        out << "    keepcost: " << formatBytes(static_cast<quint64>(info.keepcost))
-            << " (top-most releasable bytes estimate)\n";
-#else
-        out << "  unavailable: mallinfo2 is only reported for glibc builds\n";
-#endif
-
-        return text;
-    }
-
-    QString processStatusMemoryText()
-    {
-        const qint64 pid = static_cast<qint64>(::getpid());
-        const QString statusPath = QStringLiteral("/proc/%1/status").arg(pid);
-        const QString statmPath = QStringLiteral("/proc/%1/statm").arg(pid);
-        const QString smapsRollupPath = QStringLiteral("/proc/%1/smaps_rollup").arg(pid);
-
-        QString text;
-        QTextStream out(&text);
-
-        out << "Process memory:\n";
-        out << "  pid: " << pid << '\n';
-
-        QFile statusFile(statusPath);
-        bool foundStatusMemoryLine = false;
-
-        if (!statusFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            out << "  " << statusPath << ": unavailable (could not be read)\n";
+        std::optional<QDate> start, end;
+        const QDate weekStart = today.addDays(1 - today.dayOfWeek());
+        const QDate monthStart(today.year(), today.month(), 1);
+        const QDate yearStart(today.year(), 1, 1);
+        if (expression == "thisweek") {
+            start = weekStart;
+            end = weekStart.addDays(7);
+        } else if (expression == "lastweek") {
+            start = weekStart.addDays(-7);
+            end = weekStart;
+        } else if (expression == "thismonth") {
+            start = monthStart;
+            end = monthStart.addMonths(1);
+        } else if (expression == "lastmonth") {
+            start = monthStart.addMonths(-1);
+            end = monthStart;
+        } else if (expression == "thisyear") {
+            start = yearStart;
+            end = yearStart.addYears(1);
+        } else if (expression == "lastyear") {
+            start = yearStart.addYears(-1);
+            end = yearStart;
         } else {
-            out << "  from " << statusPath << ":\n";
-
-            const QByteArray contents = statusFile.readAll();
-            const QList<QByteArray> lines = contents.split('\n');
-
-            for (QByteArray line : lines) {
-                line = line.trimmed();
-
-                if (line.startsWith("VmPeak:") ||
-                    line.startsWith("VmSize:") ||
-                    line.startsWith("VmLck:") ||
-                    line.startsWith("VmPin:") ||
-                    line.startsWith("VmHWM:") ||
-                    line.startsWith("VmRSS:") ||
-                    line.startsWith("RssAnon:") ||
-                    line.startsWith("RssFile:") ||
-                    line.startsWith("RssShmem:")) {
-                    out << "    " << QString::fromUtf8(line) << '\n';
-                    foundStatusMemoryLine = true;
+            // A month name is that month of the current year (as in Everything),
+            // even when it is still in the future.
+            static constexpr std::array<std::pair<std::string_view, std::string_view>, 12> months{{
+                {"jan", "january"}, {"feb", "february"}, {"mar", "march"}, {"apr", "april"},
+                {"may", "may"}, {"jun", "june"}, {"jul", "july"}, {"aug", "august"},
+                {"sep", "september"}, {"oct", "october"}, {"nov", "november"}, {"dec", "december"}}};
+            for (int month = 0; month < 12; ++month)
+                if (expression == months[month].first || expression == months[month].second ||
+                    (month == 8 && expression == "sept")) {
+                    start = QDate(today.year(), month + 1, 1);
+                    end = start->addMonths(1);
                 }
+        }
+        if (start) {
+            const auto from = localStartOfDaySecs(*start), to = localStartOfDaySecs(*end);
+            if (!from || !to) {
+                return false;
             }
-
-            if (!foundStatusMemoryLine) {
-                out << "    no Vm*/Rss* lines found";
-                out << " (read " << contents.size() << " bytes)\n";
-            }
-        }
-
-        QFile statmFile(statmPath);
-
-        if (!statmFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            out << "  " << statmPath << ": unavailable (could not be read)\n";
-            return text;
-        }
-
-        const QByteArray statmContents = statmFile.readAll().trimmed();
-        const QList<QByteArray> fields = statmContents.split(' ');
-        const long pageSize = ::sysconf(_SC_PAGESIZE);
-
-        out << "  from " << statmPath << ":\n";
-        out << "    raw: " << QString::fromUtf8(statmContents) << '\n';
-
-        if (pageSize <= 0) {
-            out << "    page size: unavailable\n";
-            return text;
-        }
-
-        out << "    page size: " << pageSize << " bytes\n";
-
-        auto fieldToBytes = [&](int index) -> std::optional<quint64> {
-            if (index < 0 || index >= fields.size()) {
-                return std::nullopt;
-            }
-
-            bool ok = false;
-            const quint64 pages = fields.at(index).toULongLong(&ok);
-
-            if (!ok) {
-                return std::nullopt;
-            }
-
-            return pages * static_cast<quint64>(pageSize);
-        };
-
-        const std::optional<quint64> sizeBytes = fieldToBytes(0);
-        const std::optional<quint64> residentBytes = fieldToBytes(1);
-        const std::optional<quint64> sharedBytes = fieldToBytes(2);
-        const std::optional<quint64> textBytes = fieldToBytes(3);
-        const std::optional<quint64> dataBytes = fieldToBytes(5);
-
-        if (sizeBytes) {
-            out << "    size: " << formatBytes(*sizeBytes) << '\n';
-        }
-
-        if (residentBytes) {
-            out << "    resident: " << formatBytes(*residentBytes) << '\n';
-        }
-
-        if (sharedBytes) {
-            out << "    shared: " << formatBytes(*sharedBytes) << '\n';
-        }
-
-        if (textBytes) {
-            out << "    text: " << formatBytes(*textBytes) << '\n';
-        }
-
-        if (dataBytes) {
-            out << "    data + stack: " << formatBytes(*dataBytes) << '\n';
-        }
-
-        QFile smapsRollupFile(smapsRollupPath);
-
-        if (!smapsRollupFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            out << "  " << smapsRollupPath << ": unavailable (could not be read)\n";
-            return text;
-        }
-
-        out << "  from " << smapsRollupPath << ":\n";
-
-        const QByteArray smapsRollupContents = smapsRollupFile.readAll();
-        const QList<QByteArray> smapsRollupLines = smapsRollupContents.split('\n');
-
-        bool foundSmapsRollupLine = false;
-
-        for (QByteArray line : smapsRollupLines) {
-            line = line.trimmed();
-
-            if (line.startsWith("Rss:") ||
-                line.startsWith("Pss:") ||
-                line.startsWith("Pss_Dirty:") ||
-                line.startsWith("Shared_Clean:") ||
-                line.startsWith("Shared_Dirty:") ||
-                line.startsWith("Private_Clean:") ||
-                line.startsWith("Private_Dirty:") ||
-                line.startsWith("Referenced:") ||
-                line.startsWith("Anonymous:") ||
-                line.startsWith("AnonHugePages:") ||
-                line.startsWith("Swap:") ||
-                line.startsWith("SwapPss:")) {
-                out << "    " << QString::fromUtf8(line) << '\n';
-                foundSmapsRollupLine = true;
-            }
-        }
-
-        if (!foundSmapsRollupLine) {
-            out << "    no selected smaps_rollup lines found";
-            out << " (read " << smapsRollupContents.size() << " bytes)\n";
-        }
-
-        return text;
-    }
-}
-
-IndexController::IndexController(QObject* parent)
-    : QObject(parent)
-{
-}
-
-void IndexController::setSavedIndexInfoProvider(SavedIndexInfoProvider provider)
-{
-    std::unique_lock lock(indexMutex_);
-    savedIndexInfoProvider_ = std::move(provider);
-}
-
-void IndexController::DeviceIndex::buildBigramIndexParallel()
-{
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Building compact bigram index in parallel..." << std::endl;
-#endif
-
-    liveDeltaBigramFlatIndex.clear();
-
-    std::size_t totalBigrams = 0;
-
-    for (const FileRecord& rec : fileRecords) {
-        if (rec.nameLen >= 2) {
-            totalBigrams += rec.nameLen - 1;
-        }
-    }
-
-    std::vector<BigramEntry> flatEntries;
-    flatEntries.resize(totalBigrams);
-
-    const std::size_t numRecords = fileRecords.size();
-    std::vector<std::size_t> startOffsets(numRecords);
-
-    std::size_t currentOffset = 0;
-    for (std::size_t i = 0; i < numRecords; ++i) {
-        startOffsets[i] = currentOffset;
-
-        if (fileRecords[i].nameLen >= 2) {
-            currentOffset += fileRecords[i].nameLen - 1;
-        }
-    }
-
-    std::vector<uint32_t> workIndices(numRecords);
-    std::iota(workIndices.begin(), workIndices.end(), 0);
-
-    std::for_each(
-        std::execution::par,
-        workIndices.begin(),
-        workIndices.end(),
-        [&](uint32_t i) {
-            const FileRecord& rec = fileRecords[i];
-
-            if (rec.nameLen < 2) {
-                return;
-            }
-
-            const std::string_view name = lowercaseRecordName(rec, i);
-
-            if (name.size() < 2) {
-                return;
-            }
-
-            std::size_t writePos = startOffsets[i];
-
-            for (std::size_t j = 0; j <= name.size() - 2; ++j) {
-                flatEntries[writePos++] = {
-                    (static_cast<uint32_t>(static_cast<unsigned char>(name[j])) << 8) |
-                    static_cast<uint32_t>(static_cast<unsigned char>(name[j + 1])),
-                    i
-                };
-            }
-        }
-    );
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Sorting " << flatEntries.size() << " bigrams..." << std::endl;
-#endif
-
-    std::sort(std::execution::par, flatEntries.begin(), flatEntries.end());
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Removing duplicate bigrams..." << std::endl;
-#endif
-
-    auto last = std::unique(
-        std::execution::par,
-        flatEntries.begin(),
-        flatEntries.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
-        }
-    );
-
-    flatEntries.erase(last, flatEntries.end());
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Compressing bigram index..." << std::endl;
-#endif
-
-    buildCompactBigramIndexFromSortedEntries(
-        flatEntries,
-        bigramRanges,
-        bigramPostings
-    );
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Finished compact bigram index"
-              << " ranges=" << bigramRanges.size()
-              << " compressedPostingBytes=" << bigramPostings.size()
-              << "\n";
-#endif
-}
-
-const IndexController::DeviceIndex* IndexController::deviceIndex(quint64 indexId) const {
-    std::shared_lock lock(indexMutex_);
-
-    return deviceIndexUnlocked(indexId);
-}
-
-const IndexController::DeviceIndex* IndexController::deviceIndexUnlocked(quint64 indexId) const noexcept
-{
-    if (indexId >= indexLookupByIndexId_.size()) {
-        return nullptr;
-    }
-
-    return indexLookupByIndexId_[static_cast<std::size_t>(indexId)];
-}
-
-IndexController::DeviceIndex* IndexController::deviceIndexUnlocked(quint64 indexId) noexcept
-{
-    if (indexId >= indexLookupByIndexId_.size()) {
-        return nullptr;
-    }
-
-    return indexLookupByIndexId_[static_cast<std::size_t>(indexId)];
-}
-
-quint64 IndexController::addDevice(
-    const QString& deviceId,
-    const QString& devNode,
-    const QString& fsType,
-    const QString& label,
-    const QStringList& mountPoints,
-    const QString& primaryMountPoint,
-    const std::vector<BlockDeviceMountInfo>& mounts,
-    quint32 requestId
-) {
-    std::unique_lock lock(indexMutex_);
-
-    // Check whether devNode is valid
-    if (devNode.isEmpty()) {
-        std::cerr << "IndexController: Empty devNode provided for requestId=" << requestId << "\n";
-        return 0;
-    }
-
-    // Check whether a DeviceIndex with the given devNode already exists.
-    // If so, update the existing DeviceIndex with the new information and clear
-    // the file records and string pool.
-    const auto existingDevNodeIt = indexIdByDevNode_.find(devNode);
-    if (existingDevNodeIt != indexIdByDevNode_.end()) {
-        const quint64 existingIndexId = existingDevNodeIt->second;
-
-        if (DeviceIndex* existingDeviceIndex = deviceIndexUnlocked(existingIndexId)) {
-            indexIdByRequestId_[requestId] = existingIndexId;
-
-            DeviceIndex& deviceIndex = *existingDeviceIndex;
-            deviceIndex.fsType = fsType;
-            deviceIndex.label = label;
-            deviceIndex.deviceId = deviceId;
-            deviceIndex.devNode = devNode;
-            deviceIndex.mountPoints = mountPoints;
-            deviceIndex.primaryMountPoint = primaryMountPoint;
-            deviceIndex.mounts = mounts;
-            deviceIndex.mounted = !mountPoints.isEmpty();
-            deviceIndex.isReady = false;
-            deviceIndex.staleReasons = IndexStaleReason::None;
-            deviceIndex.fileRecords.clear();
-            deviceIndex.fileRecordNamespaces.clear();
-            deviceIndex.indexedFsNamespaces.clear();
-            deviceIndex.stringPool.clear();
-            deviceIndex.deletedRecordBits.clear();
-            deviceIndex.lowercaseStringPool.clear();
-            deviceIndex.lowercaseNameOffsetByRecord.clear();
-            deviceIndex.trigramRanges.clear();
-            deviceIndex.trigramPostings.clear();
-            deviceIndex.bigramRanges.clear();
-            deviceIndex.bigramPostings.clear();
-            deviceIndex.liveDeltaFlatIndex.clear();
-            deviceIndex.liveDeltaBigramFlatIndex.clear();
-            deviceIndex.recordsByExtension.clear();
-            deviceIndex.extensionIndexEntryCount = 0;
-            deviceIndex.extensionIndexLiveDeltaEntries = 0;
-            deviceIndex.fsIndexRefStorage = DeviceIndex::FsIndexRefStorage::UInt64;
-            deviceIndex.directoryFsIndexRecordRefs32.clear();
-            deviceIndex.directoryFsIndexRecordRefs64.clear();
-            deviceIndex.liveDirectoryFsIndexRecordRefs32.clear();
-            deviceIndex.liveDirectoryFsIndexRecordRefs64.clear();
-            deviceIndex.fsIndexRecordRefs32.clear();
-            deviceIndex.fsIndexRecordRefs64.clear();
-            deviceIndex.liveFsIndexRecordRefs32.clear();
-            deviceIndex.liveFsIndexRecordRefs64.clear();
-            deviceIndex.namespacedDirectoryFsIndexRecordRefs.clear();
-            deviceIndex.namespacedFsIndexRecordRefs.clear();
-            deviceIndex.clearChildRecordIndex();
-            deviceIndex.fsIndexLookupScratch.clear();
-            deviceIndex.generation++;
-            deviceIndex.lastIndexedTime = 0;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cout << "IndexController: Device already exists, so it was reset for devNode="
-                      << devNode.toStdString()
-                      << " indexId=" << existingIndexId
-                      << "\n";
-#endif
-            return 0;
-        }
-
-        // Stale path mapping: remove it and fall through to create a new device
-        indexIdByDevNode_.erase(existingDevNodeIt);
-    }
-
-    quint64 indexId = nextIndexId_++;
-
-    std::unique_ptr<DeviceIndex> deviceIndex = std::make_unique<DeviceIndex>();
-    deviceIndex->indexId = indexId;
-    deviceIndex->fsType = fsType;
-    deviceIndex->label = label;
-    deviceIndex->deviceId = deviceId;
-    deviceIndex->devNode = devNode;
-    deviceIndex->mountPoints = mountPoints;
-    deviceIndex->primaryMountPoint = primaryMountPoint;
-    deviceIndex->mounts = mounts;
-    deviceIndex->mounted = !mountPoints.isEmpty();
-    deviceIndex->staleReasons = IndexStaleReason::None;
-
-    DeviceIndex* deviceIndexRaw = deviceIndex.get();
-
-    indexByIndexId_.emplace(indexId, std::move(deviceIndex));
-
-    if (indexId >= indexLookupByIndexId_.size()) {
-        indexLookupByIndexId_.resize(static_cast<std::size_t>(indexId) + 1, nullptr);
-    }
-
-    indexLookupByIndexId_[static_cast<std::size_t>(indexId)] = deviceIndexRaw;
-
-    indexIdByDevNode_[devNode] = indexId;
-    indexIdByRequestId_[requestId] = indexId;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "IndexController: Added device " << devNode.toStdString()
-              << " deviceId=" << deviceId.toStdString()
-              << " devNode=" << devNode.toStdString()
-              << " fsType=" << fsType.toStdString()
-              << " indexId=" << indexId
-              << " requestId=" << requestId << "\n";
-#endif
-
-    return indexId;
-}
-
-void IndexController::removeDeviceByIndexId(quint64 indexId) {
-    bool removed = false;
-
-    {
-        std::unique_lock lock(indexMutex_);
-        removed = removeDeviceByIndexIdUnlocked(indexId);
-    }
-
-    if (removed) {
-        Q_EMIT deviceRemoved(indexId);
-    }
-}
-
-bool IndexController::removeDeviceByDeviceId(const QString& deviceId)
-{
-    if (deviceId.isEmpty()) {
-        return false;
-    }
-
-    quint64 removedIndexId = 0;
-    bool removed = false;
-
-    {
-        std::unique_lock lock(indexMutex_);
-
-        for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
-            if (deviceIndex && deviceIndex->deviceId == deviceId) {
-                removedIndexId = indexId;
-                removed = removeDeviceByIndexIdUnlocked(indexId);
-                break;
-            }
-        }
-    }
-
-    if (removed) {
-        Q_EMIT deviceRemoved(removedIndexId);
-    }
-
-    return removed;
-}
-
-bool IndexController::removeDeviceByIndexIdUnlocked(quint64 indexId) {
-    // Look up the owning entry in the indexId -> DeviceIndex map.
-    // We use find() instead of operator[] so we don't accidentally create
-    // a new empty entry if the indexId does not exist.
-    const auto deviceIt = indexByIndexId_.find(indexId);
-    if (deviceIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: removeDeviceByIndexId: No device for indexId=" << indexId << "\n";
-        return false;
-    }
-
-    // Capture the device path before removing the DeviceIndex object.
-    // We need this to clean up the reverse lookup map as well.
-    const QString devicePath = deviceIt->second->devNode;
-
-    // Remove the devicePath -> indexId mapping, but only if it still points
-    // to the same device we are removing.
-    const auto pathIt = indexIdByDevNode_.find(devicePath);
-    if (pathIt != indexIdByDevNode_.end() && pathIt->second == indexId) {
-        indexIdByDevNode_.erase(pathIt);
-    }
-
-    // Remove any requestId -> indexId entries that refer to this device.
-    // This keeps the request lookup table from holding stale references after
-    // a cancellation or failed scan.
-    for (auto it = indexIdByRequestId_.begin(); it != indexIdByRequestId_.end(); ) {
-        if (it->second == indexId) {
-            it = indexIdByRequestId_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    // Finally remove the owned DeviceIndex itself.
-    if (indexId < indexLookupByIndexId_.size()) {
-        indexLookupByIndexId_[static_cast<std::size_t>(indexId)] = nullptr;
-    }
-
-    indexByIndexId_.erase(deviceIt);
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "IndexController: Removed device"
-              << " devNode=" << devicePath.toStdString()
-              << " indexId=" << indexId << "\n";
-#endif
-
-    return true;
-}
-
-bool IndexController::removeDeviceByRequestId(quint32 requestId) {
-    quint64 removedIndexId = 0;
-    bool removed = false;
-
-    {
-        std::unique_lock lock(indexMutex_);
-
-        // Resolve the request to the device it belongs to.
-        const auto requestIt = indexIdByRequestId_.find(requestId);
-        if (requestIt == indexIdByRequestId_.end()) {
-            return false;
-        }
-
-        removedIndexId = requestIt->second;
-
-        // Remove the request mapping first so we don't leave a stale in-flight request.
-        indexIdByRequestId_.erase(requestIt);
-
-        // Remove the associated device and all of its reverse mappings.
-        removed = removeDeviceByIndexIdUnlocked(removedIndexId);
-    }
-
-    if (removed) {
-        Q_EMIT deviceRemoved(removedIndexId);
-    }
-
-    return removed;
-}
-
-void IndexController::appendDeviceFileRecordsByRequestId(const quint32 requestId, const std::vector<FileRecord> &records) {
-    std::unique_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecords: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecords: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "IndexController: Appending " << records.size()
-              << " file records to device " << deviceIndex.devNode.toStdString() << "\n";
-#endif
-
-    // Get the count of how many file records were the index before appending
-    const std::size_t fileRecordsCountBefore = deviceIndex.fileRecords.size();
-
-    // Reserve space for the new records
-    deviceIndex.fileRecords.reserve(fileRecordsCountBefore + records.size());
-
-    // Insert the new records into the device index.
-    // Parent pointers are resolved once after the full scan has completed.
-    deviceIndex.fileRecords.insert(deviceIndex.fileRecords.end(), records.begin(), records.end());
-    deviceIndex.resizeDeletedRecordBitsForRecordCount(deviceIndex.fileRecords.size());
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "IndexController: The index now contains " << deviceIndex.fileRecords.size()
-              << " file records for device devNode=" << deviceIndex.devNode.toStdString() << "\n";
-#endif
-}
-
-void IndexController::appendDeviceFileRecordNamespacesByRequestId(
-    const quint32 requestId,
-    const std::vector<FileRecordNamespace>& namespaces)
-{
-    std::unique_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecordNamespaces: No device index for requestId="
-                  << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecordNamespaces: No device index for indexId="
-                  << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-
-    deviceIndex.fileRecordNamespaces.reserve(
-        deviceIndex.fileRecordNamespaces.size() + namespaces.size()
-    );
-
-    deviceIndex.fileRecordNamespaces.insert(
-        deviceIndex.fileRecordNamespaces.end(),
-        namespaces.begin(),
-        namespaces.end()
-    );
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "IndexController: Appended " << namespaces.size()
-              << " file record namespace entries to device "
-              << deviceIndex.devNode.toStdString()
-              << " namespace entries now="
-              << deviceIndex.fileRecordNamespaces.size()
-              << " fileRecords="
-              << deviceIndex.fileRecords.size()
-              << "\n";
-#endif
-}
-
-void IndexController::appendDeviceStringPoolByRequestId(const quint32 requestId, QByteArrayView stringPool) {
-    std::unique_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecords: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecords: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "IndexController: Appending " << stringPool.size()
-              << " string pool characters to device devNode=" << deviceIndex.devNode.toStdString() << "\n";
-#endif
-
-    // Reserve space for the new records
-    deviceIndex.stringPool.reserve(deviceIndex.stringPool.size() + static_cast<size_t>(stringPool.size()));
-
-    // Insert the new string pool data into the device index
-    deviceIndex.stringPool.insert(deviceIndex.stringPool.end(), stringPool.begin(), stringPool.end());
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "IndexController: The index now contains " << deviceIndex.stringPool.size()
-              << " string pool characters for device devNode=" << deviceIndex.devNode.toStdString() << "\n";
-#endif
-}
-
-bool IndexController::validateScanSidecarsByRequestId(quint32 requestId, QString* errorText)
-{
-    std::shared_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        if (errorText) {
-            *errorText = QStringLiteral("No device index for requestId=%1").arg(requestId);
-        }
-
-        return false;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end() || !existingDeviceIndexIt->second) {
-        if (errorText) {
-            *errorText = QStringLiteral("No device index for indexId=%1 requestId=%2")
-                .arg(existingIndexId)
-                .arg(requestId);
-        }
-
-        return false;
-    }
-
-    const DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-
-    const bool namespaceSidecarRequired =
-        deviceIndex.fsType.trimmed().compare(QStringLiteral("btrfs"), Qt::CaseInsensitive) == 0;
-
-    if (namespaceSidecarRequired && deviceIndex.fileRecordNamespaces.empty()) {
-        if (errorText) {
-            *errorText = QStringLiteral(
-                "FileRecordNamespace sidecar is required for Btrfs scans"
-            );
-        }
-
-        return false;
-    }
-
-    if (!deviceIndex.fileRecordNamespaces.empty() &&
-        deviceIndex.fileRecordNamespaces.size() != deviceIndex.fileRecords.size()) {
-        if (errorText) {
-            *errorText = QStringLiteral(
-                "FileRecordNamespace sidecar count mismatch: namespaces=%1 records=%2"
-            )
-                .arg(deviceIndex.fileRecordNamespaces.size())
-                .arg(deviceIndex.fileRecords.size());
-        }
-
-        return false;
-    }
-
-    return true;
-}
-
-bool IndexController::removeRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
-
-    return indexIdByRequestId_.erase(requestId) > 0;
-}
-
-bool IndexController::updateDeviceRuntimeStateByDeviceId(
-    const QString& deviceId,
-    bool mounted,
-    bool showOfflineResults,
-    const QStringList& mountPoints,
-    const QString& primaryMountPoint,
-    const std::vector<BlockDeviceMountInfo>& mounts
-) {
-    if (deviceId.isEmpty()) {
-        return false;
-    }
-
-    std::unique_lock lock(indexMutex_);
-
-    for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
-        if (!deviceIndex || deviceIndex->deviceId != deviceId) {
-            continue;
-        }
-
-        deviceIndex->mounted = mounted;
-        deviceIndex->showOfflineResults = showOfflineResults;
-
-        if (!mountPoints.isEmpty() || !primaryMountPoint.isEmpty() || !mounted) {
-            deviceIndex->mountPoints = mountPoints;
-            deviceIndex->primaryMountPoint = primaryMountPoint;
-            deviceIndex->mounts = mounts;
-        }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cout << "IndexController: Updated runtime state"
-                  << " deviceId=" << deviceId.toStdString()
-                  << " mounted=" << (mounted ? "true" : "false")
-                  << " showOfflineResults=" << (showOfflineResults ? "true" : "false")
-                  << " searchable=" << (deviceIndex->isSearchable() ? "true" : "false")
-                  << "\n";
-#endif
-
-        return true;
-    }
-
-    return false;
-}
-
-IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperations(
-    const QString& deviceId,
-    const std::vector<LiveUpdateOperation>& operations)
-{
-    static quint64 nextLiveBatchDebugId = 1;
-    const quint64 liveBatchDebugId = nextLiveBatchDebugId++;
-    const auto batchStart = Clock::now();
-
-    LiveUpdateApplyResult result;
-
-    qsizetype operationUpserts = 0;
-    qsizetype operationDeletes = 0;
-    qsizetype operationMetadata = 0;
-    qsizetype operationNeedsRescan = 0;
-    qsizetype operationOther = 0;
-
-    for (const LiveUpdateOperation& operation : operations) {
-        switch (operation.kind) {
-            case LiveUpdateOperationKind::Upsert:
-                ++operationUpserts;
-                break;
-            case LiveUpdateOperationKind::DeleteEntry:
-                ++operationDeletes;
-                break;
-            case LiveUpdateOperationKind::MetadataChanged:
-                ++operationMetadata;
-                break;
-            case LiveUpdateOperationKind::NeedsRescan:
-                ++operationNeedsRescan;
-                break;
-            default:
-                ++operationOther;
-                break;
-        }
-    }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "live batch #" << liveBatchDebugId
-              << " start deviceId=" << deviceId.toStdString()
-              << " operations=" << operations.size()
-              << " upserts=" << operationUpserts
-              << " deletes=" << operationDeletes
-              << " metadata=" << operationMetadata
-              << " needsRescan=" << operationNeedsRescan
-              << " other=" << operationOther
-              << "\n";
-#endif
-
-    if (deviceId.isEmpty() || operations.empty()) {
-        return result;
-    }
-
-    std::unique_lock lock(indexMutex_);
-
-    DeviceIndex* targetIndex = nullptr;
-
-    for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
-        if (deviceIndex && deviceIndex->deviceId == deviceId) {
-            targetIndex = deviceIndex.get();
-            break;
-        }
-    }
-
-    if (!targetIndex || !targetIndex->isReady) {
-        result.missingDevice = static_cast<qsizetype>(operations.size());
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cerr << "live batch #" << liveBatchDebugId
-                  << " end missing device elapsed="
-                  << elapsedMsSince(batchStart)
-                  << "ms\n";
-#endif
-
-        return result;
-    }
-
-    const bool useNamespaces = targetIndex->hasFileRecordNamespaces();
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    if (targetIndex->fsType.compare(QStringLiteral("btrfs"), Qt::CaseInsensitive) == 0 &&
-        !useNamespaces) {
-        std::cerr << "live batch #" << liveBatchDebugId
-                  << " warning: Btrfs live update batch is not using namespace-aware matching"
-                  << " fileRecords=" << targetIndex->fileRecords.size()
-                  << " fileRecordNamespaces=" << targetIndex->fileRecordNamespaces.size()
-                  << "\n";
-    }
-#endif
-
-    if (useNamespaces) {
-        for (const LiveUpdateOperation& operation : operations) {
-            if ((operation.kind == LiveUpdateOperationKind::Upsert ||
-                 operation.kind == LiveUpdateOperationKind::MetadataChanged) &&
-                operation.fsNamespace == 0) {
-                ++result.needsRescan;
-            }
-
-            if ((operation.kind == LiveUpdateOperationKind::Upsert ||
-                 operation.kind == LiveUpdateOperationKind::DeleteEntry) &&
-                operation.parentFsNamespace == 0) {
-                ++result.needsRescan;
-            }
-        }
-
-        if (result.needsRescan > 0) {
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cerr << "live batch #" << liveBatchDebugId
-                      << " rejected namespace-aware operation batch because at least one operation had namespace 0"
-                      << "\n";
-#endif
-            return result;
-        }
-    }
-
-    std::vector<LiveUpdateOperation> filteredOperations;
-    const std::vector<LiveUpdateOperation>* operationsToApply = &operations;
-
-    if (useNamespaces) {
-        filteredOperations.reserve(operations.size());
-
-        for (const LiveUpdateOperation& operation : operations) {
-            if (operationReferencesUnindexedNamespace(*targetIndex, operation)) {
-                ++result.ignoredUnindexedNamespace;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-                std::cerr << "live batch #" << liveBatchDebugId
-                          << " ignored operation for unindexed namespace"
-                          << " kind=" << liveUpdateOperationKindToString(operation.kind).toStdString()
-                          << " fsNamespace=" << operation.fsNamespace
-                          << " parentFsNamespace=" << operation.parentFsNamespace
-                          << " inode=" << operation.inode
-                          << " parentInode=" << operation.parentInode
-                          << " name=" << operation.name.toStdString()
-                          << "\n";
-#endif
-                continue;
-            }
-
-            filteredOperations.push_back(operation);
-        }
-
-        operationsToApply = &filteredOperations;
-
-        if (operationsToApply->empty()) {
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cerr << "live batch #" << liveBatchDebugId
-                      << " ignored all operations because they only referenced unindexed namespaces"
-                      << " ignoredUnindexedNamespace=" << result.ignoredUnindexedNamespace
-                      << "\n";
-#endif
-            return result;
-        }
-    }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "live batch #" << liveBatchDebugId
-              << " using parent-child index for live delete/destination lookups"
-              << " childRecordIndexBuilt="
-              << (targetIndex->childRecordIndexBuilt ? "true" : "false")
-              << " liveParentRecordRefs=" << targetIndex->liveParentRecordRefs.size()
-              << " childRecordIndexLiveDeltaEntries="
-              << targetIndex->childRecordIndexLiveDeltaEntries
-              << "\n";
-#endif
-
-    std::vector<LiveUpdateOperation> pendingUpserts;
-    pendingUpserts.reserve(operations.size());
-
-    bool trigramIndexNeedsSort = false;
-
-    {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 collect pending upserts").arg(liveBatchDebugId)
-        );
-
-        for (const LiveUpdateOperation& operation : *operationsToApply) {
-            if (operation.kind == LiveUpdateOperationKind::Upsert) {
-                pendingUpserts.push_back(operation);
-            }
-        }
-    }
-
-    if (!pendingUpserts.empty()) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 reserve upsert storage").arg(liveBatchDebugId),
-            10
-        );
-
-        std::size_t stringBytesToAppend = 0;
-        std::size_t lowercaseStringBytesToAppend = 0;
-        std::size_t estimatedTrigramsToAppend = 0;
-        std::size_t estimatedBigramsToAppend = 0;
-        std::size_t estimatedDirectoriesToAppend = 0;
-
-        for (const LiveUpdateOperation& operation : pendingUpserts) {
-            const QByteArray nameUtf8 = operation.name.toUtf8();
-            const std::size_t nameSize = static_cast<std::size_t>(nameUtf8.size());
-
-            stringBytesToAppend += nameSize;
-
-            if (operation.isDirectory) {
-                ++estimatedDirectoriesToAppend;
-            }
-
-            bool hasAsciiUppercase = false;
-
-            for (const unsigned char c : nameUtf8) {
-                if (c >= 'A' && c <= 'Z') {
-                    hasAsciiUppercase = true;
-                    break;
-                }
-            }
-
-            if (hasAsciiUppercase) {
-                lowercaseStringBytesToAppend += nameSize;
-            }
-
-            if (nameSize >= 3) {
-                estimatedTrigramsToAppend += nameSize - 2;
-            }
-
-            if (nameSize >= 2) {
-                estimatedBigramsToAppend += nameSize - 1;
-            }
-        }
-
-        targetIndex->fileRecords.reserve(
-            targetIndex->fileRecords.size() + pendingUpserts.size()
-        );
-
-        targetIndex->reserveDeletedRecordBitsForRecordCount(
-            targetIndex->fileRecords.size() + pendingUpserts.size()
-        );
-
-        targetIndex->stringPool.reserve(
-            targetIndex->stringPool.size() + stringBytesToAppend
-        );
-
-        targetIndex->lowercaseStringPool.reserve(
-            targetIndex->lowercaseStringPool.size() + lowercaseStringBytesToAppend
-        );
-
-        targetIndex->lowercaseNameOffsetByRecord.reserve(
-            targetIndex->lowercaseNameOffsetByRecord.size() + pendingUpserts.size()
-        );
-
-        targetIndex->liveDeltaFlatIndex.reserve(
-            targetIndex->liveDeltaFlatIndex.size() + estimatedTrigramsToAppend
-        );
-
-        targetIndex->liveDeltaBigramFlatIndex.reserve(
-            targetIndex->liveDeltaBigramFlatIndex.size() + estimatedBigramsToAppend
-        );
-
-        if (targetIndex->fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
-            targetIndex->liveFsIndexRecordRefs32.reserve(
-                targetIndex->liveFsIndexRecordRefs32.size() + pendingUpserts.size()
-            );
-
-            targetIndex->liveDirectoryFsIndexRecordRefs32.reserve(
-                targetIndex->liveDirectoryFsIndexRecordRefs32.size() + estimatedDirectoriesToAppend
-            );
-        } else {
-            targetIndex->liveFsIndexRecordRefs64.reserve(
-                targetIndex->liveFsIndexRecordRefs64.size() + pendingUpserts.size()
-            );
-
-            targetIndex->liveDirectoryFsIndexRecordRefs64.reserve(
-                targetIndex->liveDirectoryFsIndexRecordRefs64.size() + estimatedDirectoriesToAppend
-            );
-        }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cerr << "live batch #" << liveBatchDebugId
-                  << " reserved upsert storage"
-                  << " pendingUpserts=" << pendingUpserts.size()
-                  << " stringBytesToAppend=" << stringBytesToAppend
-                  << " lowercaseStringBytesToAppend=" << lowercaseStringBytesToAppend
-                  << " estimatedTrigramsToAppend=" << estimatedTrigramsToAppend
-                  << " estimatedBigramsToAppend=" << estimatedBigramsToAppend
-                  << " fileRecords size/capacity="
-                  << targetIndex->fileRecords.size()
-                  << "/"
-                  << targetIndex->fileRecords.capacity()
-                  << " stringPool size/capacity="
-                  << targetIndex->stringPool.size()
-                  << "/"
-                  << targetIndex->stringPool.capacity()
-                  << "\n";
-#endif
-    }
-
-    std::vector<uint8_t> consumedUpserts(pendingUpserts.size(), 0);
-    QHash<quint64, std::vector<std::size_t>> pendingUpsertIndicesByInode;
-
-    {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 build pending upsert inode map").arg(liveBatchDebugId)
-        );
-
-        if (!pendingUpserts.empty()) {
-            pendingUpsertIndicesByInode.reserve(static_cast<qsizetype>(pendingUpserts.size()));
-
-            for (std::size_t upsertIdx = 0; upsertIdx < pendingUpserts.size(); ++upsertIdx) {
-                const LiveUpdateOperation& pendingUpsert = pendingUpserts[upsertIdx];
-
-                if (pendingUpsert.inode == 0) {
-                    continue;
-                }
-
-                pendingUpsertIndicesByInode[pendingUpsert.inode].push_back(upsertIdx);
-            }
-        }
-    }
-
-    bool fsIndexMapsNeedRebuild = false;
-
-    qsizetype deleteLookupsFound = 0;
-    qsizetype deleteLookupsMissing = 0;
-    qsizetype markDeletedTreeCalls = 0;
-    qsizetype markDeletedTreeTotalDeleted = 0;
-
-    {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 process non-upsert operations").arg(liveBatchDebugId),
-            10
-        );
-
-        for (const LiveUpdateOperation& operation : *operationsToApply) {
-            if (operation.kind == LiveUpdateOperationKind::Upsert) {
-                continue;
-            }
-
-            if (operation.kind == LiveUpdateOperationKind::MetadataChanged) {
-                if (operation.inode == 0) {
-                    ++result.missingInode;
-                    continue;
-                }
-
-                bool updatedAny = false;
-
-                if (useNamespaces) {
-                    const std::optional<uint32_t> recordIdx =
-                        targetIndex->recordIdxForNamespacedFsIndex(
-                            operation.fsNamespace,
-                            operation.inode
-                        );
-
-                    if (!recordIdx) {
-                        ++result.missingInode;
-                        continue;
-                    }
-
-                    if (*recordIdx < targetIndex->fileRecords.size() &&
-                        !targetIndex->isDeletedRecord(*recordIdx)) {
-                        FileRecord& record = targetIndex->fileRecords[*recordIdx];
-                        const bool wasDirectory = (record.flags & FileRecord_IsDir) != 0;
-
-                        updateFileRecordMetadataFromLiveUpdateOperation(record, operation);
-
-                        const bool isDirectory = (record.flags & FileRecord_IsDir) != 0;
-                        if (wasDirectory && !isDirectory) {
-                            addRecordToExtensionIndexIfApplicable(*targetIndex, *recordIdx);
-                        }
-
-                        updatedAny = true;
-                    }
-                } else {
-                    const std::vector<uint32_t>* recordIndices =
-                        targetIndex->recordIndicesForFsIndex(operation.inode);
-
-                    if (!recordIndices || recordIndices->empty()) {
-                        ++result.missingInode;
-                        continue;
-                    }
-
-                    for (const uint32_t recordIdx : *recordIndices) {
-                        if (recordIdx >= targetIndex->fileRecords.size() ||
-                            targetIndex->isDeletedRecord(recordIdx)) {
-                            continue;
-                        }
-
-                        FileRecord& record = targetIndex->fileRecords[recordIdx];
-                        const bool wasDirectory = (record.flags & FileRecord_IsDir) != 0;
-
-                        updateFileRecordMetadataFromLiveUpdateOperation(record, operation);
-
-                        const bool isDirectory = (record.flags & FileRecord_IsDir) != 0;
-                        if (wasDirectory && !isDirectory) {
-                            addRecordToExtensionIndexIfApplicable(*targetIndex, recordIdx);
-                        }
-
-                        updatedAny = true;
-                    }
-                }
-
-                if (updatedAny) {
-                    ++result.metadataChanged;
-                }
-                else {
-                    ++result.missingInode;
-                }
-
-                continue;
-            }
-
-            if (operation.kind == LiveUpdateOperationKind::DeleteEntry) {
-                if (operation.parentInode == 0 || operation.name.isEmpty()) {
-                    ++result.missingEntry;
-                    continue;
-                }
-
-                const QByteArray nameUtf8 = operation.name.toUtf8();
-                if (nameUtf8.isEmpty()) {
-                    ++result.missingEntry;
-                    continue;
-                }
-
-                const std::string_view nameView(
-                    nameUtf8.constData(),
-                    static_cast<std::size_t>(nameUtf8.size())
-                );
-
-                std::optional<uint32_t> deleteRecordIdx =
-                    useNamespaces
-                        ? targetIndex->childRecordIdxForParentFsIndexAndName(
-                            operation.parentFsNamespace,
-                            operation.parentInode,
-                            nameView
-                        )
-                        : targetIndex->childRecordIdxForParentFsIndexAndName(
-                            0,
-                            operation.parentInode,
-                            nameView
-                        );
-
-                if (!deleteRecordIdx) {
-                    deleteRecordIdx = findLiveEntryRecordByParentFsIndexAndNameFallback(
-                        *targetIndex,
-                        useNamespaces ? operation.parentFsNamespace : 0,
-                        operation.parentInode,
-                        nameView
-                    );
-                }
-
-                if (!deleteRecordIdx) {
-                    ++deleteLookupsMissing;
-                    ++result.missingEntry;
-                    continue;
-                }
-
-                ++deleteLookupsFound;
-
-                const uint32_t recordIdx = *deleteRecordIdx;
-
-                if (recordIdx >= targetIndex->fileRecords.size() ||
-                    targetIndex->isDeletedRecord(recordIdx)) {
-                    ++result.missingEntry;
-                    continue;
-                }
-
-                const FileRecord& record = targetIndex->fileRecords[recordIdx];
-                const FileRecordNamespace namespaceEntry = targetIndex->namespaceForRecord(recordIdx);
-
-                std::size_t matchingUpsertIdx = pendingUpserts.size();
-
-                const auto pendingUpsertIndicesIt =
-                    pendingUpsertIndicesByInode.constFind(record.fsIndex);
-
-                if (pendingUpsertIndicesIt != pendingUpsertIndicesByInode.cend()) {
-                    for (const std::size_t upsertIdx : pendingUpsertIndicesIt.value()) {
-                        if (consumedUpserts[upsertIdx] != 0) {
-                            continue;
-                        }
-
-                        const LiveUpdateOperation& pendingUpsert = pendingUpserts[upsertIdx];
-
-                        if (useNamespaces &&
-                            pendingUpsert.fsNamespace != namespaceEntry.fsNamespace) {
-                            continue;
-                        }
-
-                        matchingUpsertIdx = upsertIdx;
-                        break;
-                    }
-                }
-
-                if (matchingUpsertIdx != pendingUpserts.size()) {
-                    const LiveUpdateOperation& pendingUpsert = pendingUpserts[matchingUpsertIdx];
-
-                    const QByteArray pendingNameUtf8 = pendingUpsert.name.toUtf8();
-                    if (pendingNameUtf8.isEmpty()) {
-                        ++result.missingEntry;
-                        continue;
-                    }
-
-                    const std::string_view pendingNameView(
-                        pendingNameUtf8.constData(),
-                        static_cast<std::size_t>(pendingNameUtf8.size())
-                    );
-
-                    std::optional<uint32_t> existingDestination =
-                        useNamespaces
-                            ? targetIndex->childRecordIdxForParentFsIndexAndName(
-                                pendingUpsert.parentFsNamespace,
-                                pendingUpsert.parentInode,
-                                pendingNameView
-                            )
-                            : targetIndex->childRecordIdxForParentFsIndexAndName(
-                                0,
-                                pendingUpsert.parentInode,
-                                pendingNameView
-                            );
-
-                    if (!existingDestination) {
-                        existingDestination = findLiveEntryRecordByParentFsIndexAndNameFallback(
-                            *targetIndex,
-                            useNamespaces ? pendingUpsert.parentFsNamespace : 0,
-                            pendingUpsert.parentInode,
-                            pendingNameView
-                        );
-
-                        if (existingDestination) {
-                            logChildLookupMissDiagnostic(
-                                *targetIndex,
-                                useNamespaces ? pendingUpsert.parentFsNamespace : 0,
-                                pendingUpsert.parentInode,
-                                pendingNameView,
-                                *existingDestination
-                            );
-                        }
-                    }
-
-                    if (existingDestination && *existingDestination != recordIdx) {
-                        ++markDeletedTreeCalls;
-
-                        bool deletedDestinationDirectory = false;
-                        const qsizetype deletedDestinationCount =
-                            targetIndex->markDeletedRecordTree(
-                                *existingDestination,
-                                &deletedDestinationDirectory
-                            );
-
-                        markDeletedTreeTotalDeleted += deletedDestinationCount;
-
-                        if (deletedDestinationDirectory) {
-                            fsIndexMapsNeedRebuild = true;
-                        }
-
-                        if (deletedDestinationCount > 0) {
-                            targetIndex->extensionIndexLiveDeltaEntries +=
-                                static_cast<std::size_t>(deletedDestinationCount);
-                            targetIndex->childRecordIndexLiveDeltaEntries +=
-                                static_cast<std::size_t>(deletedDestinationCount);
-                            result.deleted += deletedDestinationCount;
-                        }
-                    }
-
-                    if (updateRecordIdentityFromLiveUpdateOperation(
-                            *targetIndex,
-                            recordIdx,
-                            pendingUpsert
-                    )) {
-                        consumedUpserts[matchingUpsertIdx] = 1;
-                        trigramIndexNeedsSort = true;
-
-                        if (useNamespaces) {
-                            fsIndexMapsNeedRebuild = true;
-                        }
-
-                        ++result.upserted;
-                        continue;
-                    }
-                }
-
-                ++markDeletedTreeCalls;
-
-                bool deletedDirectory = false;
-                const qsizetype deletedCount =
-                    targetIndex->markDeletedRecordTree(recordIdx, &deletedDirectory);
-
-                markDeletedTreeTotalDeleted += deletedCount;
-
-                if (deletedDirectory) {
-                    fsIndexMapsNeedRebuild = true;
-                }
-
-                if (deletedCount > 0) {
-                    targetIndex->extensionIndexLiveDeltaEntries +=
-                        static_cast<std::size_t>(deletedCount);
-                    targetIndex->childRecordIndexLiveDeltaEntries +=
-                        static_cast<std::size_t>(deletedCount);
-                    result.deleted += deletedCount;
-                }
-                else {
-                    ++result.missingEntry;
-                }
-
-                continue;
-            }
-
-            if (operation.kind == LiveUpdateOperationKind::NeedsRescan) {
-                ++result.needsRescan;
-                continue;
-            }
-
-            ++result.unsupported;
-        }
-    }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "live batch #" << liveBatchDebugId
-              << " non-upsert summary"
-              << " deleteLookupsFound=" << deleteLookupsFound
-              << " deleteLookupsMissing=" << deleteLookupsMissing
-              << " markDeletedTreeCalls=" << markDeletedTreeCalls
-              << " markDeletedTreeTotalDeleted=" << markDeletedTreeTotalDeleted
-              << "\n";
-#endif
-
-    {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 process pending upserts").arg(liveBatchDebugId),
-            10
-        );
-
-        int upsertPass = 0;
-
-        while (!pendingUpserts.empty()) {
-            ++upsertPass;
-
-            const auto passStart = Clock::now();
-
-            bool madeProgress = false;
-            std::vector<LiveUpdateOperation> stillPending;
-            stillPending.reserve(pendingUpserts.size());
-
-            qsizetype passApplied = 0;
-            qsizetype passMissingParent = 0;
-            qsizetype passNeedsRescan = 0;
-            qsizetype passUnsupported = 0;
-
-            for (std::size_t upsertIdx = 0; upsertIdx < pendingUpserts.size(); ++upsertIdx) {
-                if (consumedUpserts[upsertIdx] != 0) {
-                    continue;
-                }
-
-                const LiveUpdateOperation& operation = pendingUpserts[upsertIdx];
-
-                const UpsertApplyResult upsertResult =
-                    applyUpsertOperation(*targetIndex, operation);
-
-                switch (upsertResult) {
-                    case UpsertApplyResult::Applied:
-                        ++result.upserted;
-                        ++passApplied;
-                        madeProgress = true;
-                        trigramIndexNeedsSort = true;
-                        break;
-
-                    case UpsertApplyResult::AppliedNeedsFsIndexRebuild:
-                        ++result.upserted;
-                        ++passApplied;
-                        madeProgress = true;
-                        trigramIndexNeedsSort = true;
-                        fsIndexMapsNeedRebuild = true;
-                        break;
-
-                    case UpsertApplyResult::MissingParent:
-                        ++passMissingParent;
-                        stillPending.push_back(operation);
-                        break;
-
-                    case UpsertApplyResult::NeedsRescan:
-                        ++result.needsRescan;
-                        ++passNeedsRescan;
-                        break;
-
-                    case UpsertApplyResult::Invalid:
-                    case UpsertApplyResult::NotUpsert:
-                        ++result.unsupported;
-                        ++passUnsupported;
-                        break;
-                }
-            }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cerr << "live batch #" << liveBatchDebugId
-                      << " upsert pass " << upsertPass
-                      << " input=" << pendingUpserts.size()
-                      << " applied=" << passApplied
-                      << " missingParent=" << passMissingParent
-                      << " needsRescan=" << passNeedsRescan
-                      << " unsupported=" << passUnsupported
-                      << " elapsed=" << elapsedMsSince(passStart)
-                      << "ms\n";
-#endif
-
-            if (!madeProgress) {
-                result.missingParent += static_cast<qsizetype>(stillPending.size());
-                break;
-            }
-
-            pendingUpserts = std::move(stillPending);
-            consumedUpserts.assign(pendingUpserts.size(), 0);
-        }
-    }
-
-    if (fsIndexMapsNeedRebuild) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 rebuild fs index maps").arg(liveBatchDebugId),
-            10
-        );
-
-        // Rebuild inode maps so deleted/replaced records no longer participate
-        // in metadata updates, parent lookup, or future live-update matching.
-        targetIndex->rebuildFsIndexMaps();
-    }
-
-    if (trigramIndexNeedsSort) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 sort live update trigram index").arg(liveBatchDebugId),
-            10
-        );
-
-        sortLiveUpdateTrigramIndex(*targetIndex);
-        sortLiveUpdateBigramIndex(*targetIndex);
-    }
-
-    if (targetIndex->fsIndexLiveRefCount() > 0) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 sort live fs-index refs").arg(liveBatchDebugId),
-            10
-        );
-
-        sortLiveFsIndexRecordRefs(*targetIndex);
-    }
-
-    if (targetIndex->directoryFsIndexLiveRefCount() > 0) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 sort live directory fs-index refs").arg(liveBatchDebugId),
-            10
-        );
-
-        sortLiveDirectoryFsIndexRecordRefs(*targetIndex);
-    }
-
-    if (!targetIndex->liveParentRecordRefs.empty()) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 sort live parent-child refs").arg(liveBatchDebugId),
-            10
-        );
-
-        targetIndex->sortAndDeduplicateLiveParentRecordRefs();
-    }
-
-    if (targetIndex->shouldRebuildChildRecordIndexAfterLiveUpdates()) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 rebuild parent-child index").arg(liveBatchDebugId),
-            10
-        );
-
-        targetIndex->rebuildChildRecordIndex();
-    }
-
-    if (shouldRebuildFsIndexAfterLiveUpdates(*targetIndex)) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 rebuild fs-index refs").arg(liveBatchDebugId),
-            10
-        );
-
-        rebuildFsIndexAfterLiveUpdates(*targetIndex);
-    }
-
-    if (shouldRebuildTrigramIndexAfterLiveUpdates(*targetIndex)) {
-        PhaseTimer timer(
-             QStringLiteral("live batch #%1 rebuild trigram index").arg(liveBatchDebugId),
-             10
-        );
-
-        rebuildTrigramIndexAfterLiveUpdates(*targetIndex);
-    }
-
-    if (shouldRebuildBigramIndexAfterLiveUpdates(*targetIndex)) {
-        PhaseTimer timer(
-             QStringLiteral("live batch #%1 rebuild bigram index").arg(liveBatchDebugId),
-             10
-        );
-
-        rebuildBigramIndexAfterLiveUpdates(*targetIndex);
-    }
-
-    if (shouldRebuildExtensionIndexAfterLiveUpdates(*targetIndex)) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 rebuild extension index").arg(liveBatchDebugId),
-            10
-        );
-
-        rebuildExtensionIndexAfterLiveUpdates(*targetIndex);
-    }
-
-    if (targetIndex->fsType.compare(QStringLiteral("btrfs"), Qt::CaseInsensitive) == 0 &&
-        !targetIndex->hasFileRecordNamespaces()) {
-        ++result.needsRescan;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cerr << "live batch #" << liveBatchDebugId
-                  << " error: Btrfs namespace sidecar invariant broken"
-                  << " fileRecords=" << targetIndex->fileRecords.size()
-                  << " fileRecordNamespaces=" << targetIndex->fileRecordNamespaces.size()
-                  << "\n";
-#endif
-    }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "IndexController: applied live update operations"
-              << " deviceId=" << deviceId.toStdString()
-              << " metadataChanged=" << result.metadataChanged
-              << " upserted=" << result.upserted
-              << " deleted=" << result.deleted
-              << " needsRescan=" << result.needsRescan
-              << " unsupported=" << result.unsupported
-              << " missingDevice=" << result.missingDevice
-              << " missingInode=" << result.missingInode
-              << " missingParent=" << result.missingParent
-              << " missingEntry=" << result.missingEntry
-              << " ignoredUnindexedNamespace=" << result.ignoredUnindexedNamespace
-              << "\n";
-
-    std::cerr << "live batch #" << liveBatchDebugId
-              << " end elapsed=" << elapsedMsSince(batchStart)
-              << "ms"
-              << " result metadataChanged=" << result.metadataChanged
-              << " upserted=" << result.upserted
-              << " deleted=" << result.deleted
-              << " needsRescan=" << result.needsRescan
-              << " unsupported=" << result.unsupported
-              << " missingDevice=" << result.missingDevice
-              << " missingInode=" << result.missingInode
-              << " missingParent=" << result.missingParent
-              << " missingEntry=" << result.missingEntry
-              << " ignoredUnindexedNamespace=" << result.ignoredUnindexedNamespace
-              << " extensionIndexLiveDeltaEntries=" << targetIndex->extensionIndexLiveDeltaEntries
-              << " extensionIndexEntries=" << targetIndex->extensionIndexEntryCount
-              << "\n";
-#endif
-
-    return result;
-}
-
-void IndexController::setReadyState(quint32 requestId, bool isReady) {
-    bool shouldTrimAllocator = false;
-
-    {
-        std::unique_lock lock(indexMutex_);
-
-        const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-        if (existingIndexIdIt == indexIdByRequestId_.end()) {
-            std::cerr << "IndexController: setReadyState: No device index for requestId=" << requestId << "\n";
-            return;
-        }
-
-        const quint64 existingIndexId = existingIndexIdIt->second;
-
-        const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-        if (existingDeviceIndexIt == indexByIndexId_.end()) {
-            std::cerr << "IndexController: setReadyState: No device index for indexId=" << existingIndexId
-                      << " requestId=" << requestId << "\n";
-            return;
-        }
-
-        DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-
-        const bool becameReady = isReady && !deviceIndex.isReady;
-        deviceIndex.isReady = isReady;
-
-        if (becameReady) {
-            deviceIndex.staleReasons = IndexStaleReason::None;
-            deviceIndex.lastIndexedTime = QDateTime::currentSecsSinceEpoch();
-            deviceIndex.lastUpdatedTime = deviceIndex.lastIndexedTime;
-            deviceIndex.compactDeletedRecordBits();
-            deviceIndex.fileRecordNamespaces.shrink_to_fit();
-            deviceIndex.namespacedDirectoryFsIndexRecordRefs.shrink_to_fit();
-            deviceIndex.namespacedFsIndexRecordRefs.shrink_to_fit();
-            shouldTrimAllocator = true;
-        }
-    }
-
-#if defined(__GLIBC__)
-    if (shouldTrimAllocator) {
-        ::malloc_trim(0);
-    }
-#endif
-}
-
-bool IndexController::setStaleReasonsByDeviceId(
-    const QString& deviceId,
-    IndexStaleReason reasons
-) {
-    if (deviceId.isEmpty()) {
-        return false;
-    }
-
-    std::unique_lock lock(indexMutex_);
-
-    bool changed = false;
-
-    for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
-        Q_UNUSED(indexId);
-
-        if (!deviceIndex || deviceIndex->deviceId != deviceId) {
-            continue;
-        }
-
-        if (deviceIndex->staleReasons != reasons) {
-            deviceIndex->staleReasons = reasons;
-            changed = true;
-        }
-    }
-
-    return changed;
-}
-
-bool IndexController::addStaleReasonByDeviceId(
-    const QString& deviceId,
-    IndexStaleReason reason
-) {
-    if (deviceId.isEmpty() || reason == IndexStaleReason::None) {
-        return false;
-    }
-
-    std::unique_lock lock(indexMutex_);
-
-    bool changed = false;
-
-    for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
-        Q_UNUSED(indexId);
-
-        if (!deviceIndex || deviceIndex->deviceId != deviceId) {
-            continue;
-        }
-
-        const IndexStaleReason nextReasons = deviceIndex->staleReasons | reason;
-        if (deviceIndex->staleReasons != nextReasons) {
-            deviceIndex->staleReasons = nextReasons;
-            changed = true;
-        }
-    }
-
-    return changed;
-}
-
-bool IndexController::clearStaleReasonByDeviceId(
-    const QString& deviceId,
-    IndexStaleReason reason
-) {
-    if (deviceId.isEmpty() || reason == IndexStaleReason::None) {
-        return false;
-    }
-
-    using Underlying = std::underlying_type_t<IndexStaleReason>;
-
-    std::unique_lock lock(indexMutex_);
-
-    bool changed = false;
-
-    for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
-        Q_UNUSED(indexId);
-
-        if (!deviceIndex || deviceIndex->deviceId != deviceId) {
-            continue;
-        }
-
-        const auto current = static_cast<Underlying>(deviceIndex->staleReasons);
-        const auto mask = static_cast<Underlying>(reason);
-        const auto next = static_cast<IndexStaleReason>(current & ~mask);
-
-        if (deviceIndex->staleReasons != next) {
-            deviceIndex->staleReasons = next;
-            changed = true;
-        }
-    }
-
-    return changed;
-}
-
-bool IndexController::markStaleByDeviceId(const QString& deviceId, bool stale)
-{
-    return stale
-        ? addStaleReasonByDeviceId(deviceId, IndexStaleReason::LiveUpdateFailure)
-        : setStaleReasonsByDeviceId(deviceId, IndexStaleReason::None);
-}
-
-bool IndexController::markUpdatedByDeviceId(const QString& deviceId, qint64 updateTime)
-{
-    if (deviceId.isEmpty()) {
-        return false;
-    }
-
-    if (updateTime <= 0) {
-        updateTime = QDateTime::currentSecsSinceEpoch();
-    }
-
-    std::unique_lock lock(indexMutex_);
-
-    bool changed = false;
-
-    for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
-        Q_UNUSED(indexId);
-
-        if (!deviceIndex || deviceIndex->deviceId != deviceId) {
-            continue;
-        }
-
-        if (deviceIndex->lastUpdatedTime != updateTime) {
-            deviceIndex->lastUpdatedTime = updateTime;
-            changed = true;
-        }
-    }
-
-    return changed;
-}
-
-bool IndexController::hasStaleIndexes() const
-{
-    std::shared_lock lock(indexMutex_);
-
-    for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
-        Q_UNUSED(indexId);
-
-        if (deviceIndex &&
-            deviceIndex->isReady &&
-            hasAnyIndexStaleReason(deviceIndex->staleReasons)) {
+            out = {};
+            out.minInclusive = *from;
+            out.maxExclusive = *to;
             return true;
         }
     }
 
-    return false;
-}
-
-QStringList IndexController::staleDeviceIds() const
-{
-    QStringList out;
-
-    std::shared_lock lock(indexMutex_);
-
-    for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
-        Q_UNUSED(indexId);
-
-        if (!deviceIndex ||
-            !deviceIndex->isReady ||
-            !hasAnyIndexStaleReason(deviceIndex->staleReasons)) {
-            continue;
-        }
-
-        if (!deviceIndex->deviceId.isEmpty()) {
-            out << deviceIndex->deviceId;
-        }
-    }
-
-    out.removeDuplicates();
-    return out;
-}
-
-std::optional<IndexController::CoreSnapshot> IndexController::coreSnapshotForDeviceId(
-    const QString& deviceId
-) const {
-    if (deviceId.isEmpty()) {
-        return std::nullopt;
-    }
-
-    std::shared_lock lock(indexMutex_);
-
-    for (const auto& [indexId, deviceIndexPtr] : indexByIndexId_) {
-        Q_UNUSED(indexId);
-
-        if (!deviceIndexPtr || deviceIndexPtr->deviceId != deviceId || !deviceIndexPtr->isReady) {
-            continue;
-        }
-
-        const DeviceIndex& device = *deviceIndexPtr;
-
-        CoreSnapshot snapshot;
-        snapshot.deviceId = device.deviceId;
-        snapshot.devNode = device.devNode;
-        snapshot.fsType = device.fsType;
-        snapshot.label = device.label;
-        snapshot.mountPoints = device.mountPoints;
-        snapshot.primaryMountPoint = device.primaryMountPoint;
-        snapshot.mounts = device.mounts;
-        snapshot.mounted = device.mounted;
-        snapshot.showOfflineResults = device.showOfflineResults;
-        snapshot.lastIndexedTime = device.lastIndexedTime;
-        snapshot.lastUpdatedTime = device.lastUpdatedTime;
-        snapshot.fileRecords = device.fileRecords;
-        snapshot.fileRecordNamespaces = device.fileRecordNamespaces;
-        snapshot.stringPool = device.stringPool;
-        snapshot.deletedRecordBits = device.deletedRecordBits;
-
-        return snapshot;
-    }
-
-    return std::nullopt;
-}
-
-bool IndexController::addDeviceFromCoreSnapshot(CoreSnapshot snapshot)
-{
-    if (snapshot.deviceId.isEmpty() || snapshot.devNode.isEmpty()) {
-        return false;
-    }
-
-    std::unique_ptr<DeviceIndex> deviceIndex = std::make_unique<DeviceIndex>();
-
+    // "N<unit>": the last N minutes/hours (from now) or days/weeks/months/
+    // years (from the start of that day), up to and including now.
     {
-        std::unique_lock lock(indexMutex_);
-
-        for (const auto& [existingIndexId, existingIndex] : indexByIndexId_) {
-            if (existingIndex && existingIndex->deviceId == snapshot.deviceId) {
-                removeDeviceByIndexIdUnlocked(existingIndexId);
-                break;
+        const auto digits = std::find_if(expression.begin(), expression.end(),
+                                         [](unsigned char c) { return c < '0' || c > '9'; }) - expression.begin();
+        const auto unit = expression.substr(digits);
+        enum Unit { Minutes, Weeks, Months, Years, None } kind = None;
+        for (std::string_view u : {"min", "mins", "minute", "minutes"})
+            if (unit == u) kind = Minutes;
+        for (std::string_view u : {"w", "week", "weeks"})
+            if (unit == u) kind = Weeks;
+        for (std::string_view u : {"month", "months"})
+            if (unit == u) kind = Months;
+        for (std::string_view u : {"y", "year", "years"})
+            if (unit == u) kind = Years;
+        if (kind != None) {
+            quint64 count = 0;
+            if (!parseUnsignedDecimal(expression.substr(0, digits), count) ||
+                count > static_cast<quint64>(std::numeric_limits<int>::max() / 7)) {
+                return false;
             }
-        }
-
-        const quint64 indexId = nextIndexId_++;
-
-        deviceIndex->indexId = indexId;
-        deviceIndex->deviceId = snapshot.deviceId;
-        deviceIndex->devNode = snapshot.devNode;
-        deviceIndex->fsType = snapshot.fsType;
-        deviceIndex->label = snapshot.label;
-        deviceIndex->mountPoints = snapshot.mountPoints;
-        deviceIndex->primaryMountPoint = snapshot.primaryMountPoint;
-        deviceIndex->mounts = snapshot.mounts;
-        deviceIndex->mounted = snapshot.mounted;
-        deviceIndex->showOfflineResults = snapshot.showOfflineResults;
-        deviceIndex->lastIndexedTime = snapshot.lastIndexedTime;
-        deviceIndex->lastUpdatedTime = snapshot.lastUpdatedTime;
-        deviceIndex->staleReasons = IndexStaleReason::LoadedFromDiskNeedsRefresh;
-        deviceIndex->fileRecords = std::move(snapshot.fileRecords);
-        deviceIndex->fileRecordNamespaces = std::move(snapshot.fileRecordNamespaces);
-        deviceIndex->stringPool = std::move(snapshot.stringPool);
-        deviceIndex->deletedRecordBits = std::move(snapshot.deletedRecordBits);
-
-        DeviceIndex* raw = deviceIndex.get();
-        indexByIndexId_.emplace(indexId, std::move(deviceIndex));
-
-        if (indexId >= indexLookupByIndexId_.size()) {
-            indexLookupByIndexId_.resize(static_cast<std::size_t>(indexId) + 1, nullptr);
-        }
-
-        indexLookupByIndexId_[static_cast<std::size_t>(indexId)] = raw;
-        indexIdByDevNode_[raw->devNode] = indexId;
-
-        raw->buildLowercaseStringPool();
-        raw->resolveParentPointers();
-        raw->buildTrigramIndexParallel();
-        raw->buildBigramIndexParallel();
-        raw->buildExtensionIndex();
-        raw->isReady = true;
-    }
-
-    return true;
-}
-
-QString IndexController::memoryStatsText() const
-{
-    std::shared_lock lock(indexMutex_);
-
-    QString text;
-    QTextStream out(&text);
-
-    out << processStatusMemoryText();
-    out << '\n';
-
-    out << allocatorMemoryText();
-    out << '\n';
-
-    out << "Type sizes:\n";
-    out << "  sizeof(FileRecord): " << sizeof(FileRecord) << " bytes\n";
-    out << "  sizeof(FileRecordNamespace): " << sizeof(FileRecordNamespace) << " bytes\n";
-    out << "  sizeof(indexed namespace id): " << sizeof(quint64) << " bytes\n";
-    out << "  sizeof(TrigramEntry): " << sizeof(TrigramEntry) << " bytes\n";
-    out << "  sizeof(TrigramRange): " << sizeof(TrigramRange) << " bytes\n";
-    out << "  sizeof(RecordHandle): " << sizeof(RecordHandle) << " bytes\n";
-    out << "  sizeof(std::vector<uint32_t>): " << sizeof(std::vector<uint32_t>) << " bytes\n";
-    out << "  sizeof(FsIndexRecordRef32): "
-        << sizeof(DeviceIndex::FsIndexRecordRef32)
-        << " bytes\n";
-    out << "  sizeof(FsIndexRecordRef64): "
-        << sizeof(DeviceIndex::FsIndexRecordRef64)
-        << " bytes\n";
-    out << "  sizeof(NamespacedFsIndexRecordRef): "
-        << sizeof(DeviceIndex::NamespacedFsIndexRecordRef)
-        << " bytes\n";
-    out << "  sizeof(ParentRecordRef): "
-        << sizeof(DeviceIndex::ParentRecordRef)
-        << " bytes\n";
-    out << "  sizeof(recordsByExtension::value_type): "
-        << sizeof(typename decltype(std::declval<DeviceIndex>().recordsByExtension)::value_type)
-        << " bytes\n";
-    out << '\n';
-
-    out << "IndexController:\n";
-    out << "  devices: " << indexByIndexId_.size() << '\n';
-    out << "  indexByIndexId buckets: " << indexByIndexId_.bucket_count() << '\n';
-    out << "  indexIdByDevNode entries/buckets: "
-        << indexIdByDevNode_.size()
-        << '/'
-        << indexIdByDevNode_.bucket_count()
-        << '\n';
-    out << "  indexIdByRequestId entries/buckets: "
-        << indexIdByRequestId_.size()
-        << '/'
-        << indexIdByRequestId_.bucket_count()
-        << "\n\n";
-
-    quint64 grandVectorBytes = 0;
-    quint64 grandApproxHashPayloadBytes = 0;
-    quint64 grandApproxHashBucketBytes = 0;
-    quint64 grandEstimatedHashNodeOverhead24Bytes = 0;
-
-    std::size_t grandRecords = 0;
-    std::size_t grandFileRecordNamespaceEntries = 0;
-    std::size_t grandIndexedFsNamespaces = 0;
-    std::size_t grandNamespacedDirectoryRefs = 0;
-    std::size_t grandNamespacedFsIndexRefs = 0;
-    std::size_t grandIndexesWithNamespaceSidecars = 0;
-    std::size_t grandIndexesWithInvalidNamespaceSidecars = 0;
-    std::size_t grandFlatTrigrams = 0;
-    std::size_t grandFlatBigrams = 0;
-    std::size_t grandLiveDeltaTrigrams = 0;
-    std::size_t grandLiveDeltaBigrams = 0;
-    std::size_t grandStringBytes = 0;
-    std::size_t grandLowercaseStringBytes = 0;
-    std::size_t grandLowercaseNameOffsetEntries = 0;
-    std::size_t grandFsIndexStoredRecordRefs = 0;
-    std::size_t grandFsIndexFullRecordRefs = 0;
-    std::size_t grandFsIndexLiveRecordRefs = 0;
-    std::size_t grandFsIndexRecordsOmittedBecauseDeleted = 0;
-    std::size_t grandFsIndexLiveRecordsChecked = 0;
-    std::size_t grandFsIndexDeletedRecordsSkippedForWidth = 0;
-    std::size_t grandFsIndexRecordsRequiringUInt64Refs = 0;
-    uint64_t grandMaxFsIndex = 0;
-    uint64_t grandMaxParentFsIndex = 0;
-    bool grandFsIndexSelectedStorageMatchesLiveRecords = true;
-    std::size_t grandExtensionStoredRecordRefs = 0;
-    std::size_t maxSearchResultsFromReadySearchableDevices = 0;
-
-    quint64 grandTrigramPostingsCapacityBytes = 0;
-    quint64 grandBigramPostingsCapacityBytes = 0;
-    quint64 grandRawUint32TrigramPostingBytes = 0;
-    quint64 grandRawUint32BigramPostingBytes = 0;
-
-    std::size_t grandCompressedTrigramRangesChecked = 0;
-    std::size_t grandCompressedTrigramInvalidOffsets = 0;
-    std::size_t grandCompressedTrigramDecodeFailures = 0;
-    std::size_t grandCompressedTrigramNonMonotonicLists = 0;
-    std::size_t grandCompressedTrigramOutOfRangeRecordRefs = 0;
-    std::size_t grandCompressedTrigramTrailingBytesInRanges = 0;
-
-    std::size_t grandLowercaseValidRecords = 0;
-    std::size_t grandLowercaseInvalidStringRefs = 0;
-    std::size_t grandRecordsWithAsciiUppercase = 0;
-    std::size_t grandRecordsWithoutAsciiUppercase = 0;
-    std::size_t grandNameBytesWithAsciiUppercase = 0;
-    std::size_t grandNameBytesWithoutAsciiUppercase = 0;
-    std::size_t grandAsciiUppercaseByteCount = 0;
-
-    for (const auto& [indexId, deviceIndexPtr] : indexByIndexId_) {
-        if (!deviceIndexPtr) {
-            continue;
-        }
-
-        const DeviceIndex& device = *deviceIndexPtr;
-
-        const quint64 fileRecordsBytes = vectorCapacityBytes(device.fileRecords);
-        const quint64 fileRecordNamespacesBytes = vectorCapacityBytes(device.fileRecordNamespaces);
-        const quint64 indexedFsNamespacesBytes = vectorCapacityBytes(device.indexedFsNamespaces);
-        const quint64 stringPoolBytes = vectorCapacityBytes(device.stringPool);
-        const quint64 lowercaseStringPoolBytes = vectorCapacityBytes(device.lowercaseStringPool);
-        const quint64 lowercaseNameOffsetByRecordBytes =
-            vectorCapacityBytes(device.lowercaseNameOffsetByRecord);
-        const quint64 deletedBitsBytes = vectorCapacityBytes(device.deletedRecordBits);
-        const quint64 trigramRangesBytes = vectorCapacityBytes(device.trigramRanges);
-        const quint64 trigramPostingsBytes = vectorCapacityBytes(device.trigramPostings);
-        const quint64 bigramRangesBytes = vectorCapacityBytes(device.bigramRanges);
-        const quint64 bigramPostingsBytes = vectorCapacityBytes(device.bigramPostings);
-        const quint64 liveDeltaFlatIndexBytes = vectorCapacityBytes(device.liveDeltaFlatIndex);
-        const quint64 liveDeltaBigramFlatIndexBytes = vectorCapacityBytes(device.liveDeltaBigramFlatIndex);
-        const quint64 directoryFsIndexRecordRefs32Bytes =
-            vectorCapacityBytes(device.directoryFsIndexRecordRefs32);
-        const quint64 directoryFsIndexRecordRefs64Bytes =
-            vectorCapacityBytes(device.directoryFsIndexRecordRefs64);
-        const quint64 liveDirectoryFsIndexRecordRefs32Bytes =
-            vectorCapacityBytes(device.liveDirectoryFsIndexRecordRefs32);
-        const quint64 liveDirectoryFsIndexRecordRefs64Bytes =
-            vectorCapacityBytes(device.liveDirectoryFsIndexRecordRefs64);
-        const quint64 fsIndexRecordRefs32Bytes =
-            vectorCapacityBytes(device.fsIndexRecordRefs32);
-        const quint64 fsIndexRecordRefs64Bytes =
-            vectorCapacityBytes(device.fsIndexRecordRefs64);
-        const quint64 liveFsIndexRecordRefs32Bytes =
-            vectorCapacityBytes(device.liveFsIndexRecordRefs32);
-        const quint64 liveFsIndexRecordRefs64Bytes =
-            vectorCapacityBytes(device.liveFsIndexRecordRefs64);
-        const quint64 namespacedDirectoryFsIndexRecordRefsBytes =
-            vectorCapacityBytes(device.namespacedDirectoryFsIndexRecordRefs);
-        const quint64 namespacedFsIndexRecordRefsBytes =
-            vectorCapacityBytes(device.namespacedFsIndexRecordRefs);
-        const quint64 childRecordOffsetsBytes =
-            vectorCapacityBytes(device.childRecordOffsets);
-        const quint64 childRecordRefsBytes =
-            vectorCapacityBytes(device.childRecordRefs);
-        const quint64 liveParentRecordRefsBytes =
-            vectorCapacityBytes(device.liveParentRecordRefs);
-
-        const quint64 directoryFsIndexRecordRefsBytes =
-            directoryFsIndexRecordRefs32Bytes +
-            directoryFsIndexRecordRefs64Bytes;
-
-        const quint64 liveDirectoryFsIndexRecordRefsBytes =
-            liveDirectoryFsIndexRecordRefs32Bytes +
-            liveDirectoryFsIndexRecordRefs64Bytes;
-
-        const quint64 fsIndexRecordRefsBytes =
-            fsIndexRecordRefs32Bytes +
-            fsIndexRecordRefs64Bytes;
-
-        const quint64 liveFsIndexRecordRefsBytes =
-            liveFsIndexRecordRefs32Bytes +
-            liveFsIndexRecordRefs64Bytes;
-
-        const TrigramDistributionStats trigramStats =
-            calculateTrigramDistributionStats(
-                device.trigramRanges,
-                device.trigramPostings
-            );
-
-        const TrigramDistributionStats bigramStats =
-            calculateTrigramDistributionStats(
-                device.bigramRanges,
-                device.bigramPostings
-            );
-
-        const CompressedTrigramValidationStats trigramValidationStats =
-            validateCompressedTrigramIndex(
-                device.trigramRanges,
-                device.trigramPostings,
-                device.fileRecords.size()
-            );
-
-        grandTrigramPostingsCapacityBytes += trigramPostingsBytes;
-        grandBigramPostingsCapacityBytes += bigramPostingsBytes;
-        grandRawUint32TrigramPostingBytes += trigramStats.rawUint32PostingBytes;
-        grandRawUint32BigramPostingBytes += bigramStats.rawUint32PostingBytes;
-
-        grandCompressedTrigramRangesChecked += trigramValidationStats.rangesChecked;
-        grandCompressedTrigramInvalidOffsets += trigramValidationStats.invalidOffsets;
-        grandCompressedTrigramDecodeFailures += trigramValidationStats.decodeFailures;
-        grandCompressedTrigramNonMonotonicLists += trigramValidationStats.nonMonotonicLists;
-        grandCompressedTrigramOutOfRangeRecordRefs += trigramValidationStats.outOfRangeRecordRefs;
-        grandCompressedTrigramTrailingBytesInRanges += trigramValidationStats.trailingBytesInRanges;
-
-        const LowercasePoolOpportunity lowercaseOpportunity =
-            calculateLowercasePoolOpportunity(device);
-
-        const quint64 sparseLowercasePoolBytes =
-            static_cast<quint64>(lowercaseOpportunity.sparseLowercasePoolBytes());
-
-        const quint64 lowercasePoolOnlySavingBytes =
-            lowercaseStringPoolBytes > sparseLowercasePoolBytes
-                ? lowercaseStringPoolBytes - sparseLowercasePoolBytes
-                : 0;
-
-        const quint64 perRecordUint32MetadataBytes =
-            static_cast<quint64>(device.fileRecords.size()) * sizeof(uint32_t);
-
-        const quint64 sparseLowercaseWithPerRecordUint32Bytes =
-            sparseLowercasePoolBytes + perRecordUint32MetadataBytes;
-
-        const quint64 lowercaseSavingWithPerRecordUint32Bytes =
-            lowercaseStringPoolBytes > sparseLowercaseWithPerRecordUint32Bytes
-                ? lowercaseStringPoolBytes - sparseLowercaseWithPerRecordUint32Bytes
-                : 0;
-
-        const std::size_t fsIndexStoredRecordRefs =
-            device.fsIndexStoredRefCount();
-
-        std::size_t fsIndexRecordsOmittedBecauseDeleted = 0;
-
-        for (uint32_t recordIdx = 0;
-             recordIdx < static_cast<uint32_t>(device.fileRecords.size());
-             ++recordIdx) {
-            if (device.isDeletedRecord(recordIdx)) {
-                ++fsIndexRecordsOmittedBecauseDeleted;
+            const qint64 now = QDateTime::currentSecsSinceEpoch();
+            const int n = static_cast<int>(count);
+            std::optional<qint64> from;
+            if (kind == Minutes)
+                from = now - static_cast<qint64>(count) * 60;
+            else
+                from = localStartOfDaySecs(kind == Weeks    ? today.addDays(-7 * n)
+                                           : kind == Months ? today.addMonths(-n)
+                                                            : today.addYears(-n));
+            if (!from) {
+                return false;
             }
-             }
-
-        const FsIndexKeyWidthStats fsIndexKeyWidthStats =
-            calculateFsIndexKeyWidthStats(device);
-
-        quint64 extensionVectorObjectBytes = 0;
-        quint64 extensionVectorStorageBytes = 0;
-        std::size_t extensionStoredRecordRefs = 0;
-
-        for (const auto& [extension, recordIndices] : device.recordsByExtension) {
-            Q_UNUSED(extension);
-            extensionVectorObjectBytes += sizeof(recordIndices);
-            extensionVectorStorageBytes += vectorCapacityBytes(recordIndices);
-            extensionStoredRecordRefs += recordIndices.size();
-        }
-
-        const quint64 deviceVectorBytes =
-            fileRecordsBytes +
-            fileRecordNamespacesBytes +
-            indexedFsNamespacesBytes +
-            stringPoolBytes +
-            lowercaseStringPoolBytes +
-            lowercaseNameOffsetByRecordBytes +
-            deletedBitsBytes +
-            trigramRangesBytes +
-            trigramPostingsBytes +
-            bigramRangesBytes +
-            bigramPostingsBytes +
-            liveDeltaFlatIndexBytes +
-            liveDeltaBigramFlatIndexBytes +
-            directoryFsIndexRecordRefsBytes +
-            liveDirectoryFsIndexRecordRefsBytes +
-            fsIndexRecordRefsBytes +
-            liveFsIndexRecordRefsBytes +
-            namespacedDirectoryFsIndexRecordRefsBytes +
-            namespacedFsIndexRecordRefsBytes +
-            childRecordOffsetsBytes +
-            childRecordRefsBytes +
-            liveParentRecordRefsBytes +
-            vectorCapacityBytes(device.fsIndexLookupScratch) +
-            extensionVectorStorageBytes;
-
-        const quint64 deviceApproxHashPayloadBytes =
-            approximateUnorderedMapNodePayloadBytes(device.recordsByExtension) +
-            extensionVectorObjectBytes;
-
-        const quint64 deviceApproxHashBucketBytes =
-            approximateUnorderedMapBucketBytes(device.recordsByExtension);
-
-        const quint64 deviceEstimatedHashNodeOverhead24Bytes =
-            estimatedUnorderedMapNodeOverheadBytes(device.recordsByExtension, 24);
-
-        grandVectorBytes += deviceVectorBytes;
-        grandApproxHashPayloadBytes += deviceApproxHashPayloadBytes;
-        grandApproxHashBucketBytes += deviceApproxHashBucketBytes;
-        grandEstimatedHashNodeOverhead24Bytes += deviceEstimatedHashNodeOverhead24Bytes;
-
-        grandRecords += device.fileRecords.size();
-        grandFileRecordNamespaceEntries += device.fileRecordNamespaces.size();
-        grandIndexedFsNamespaces += device.indexedFsNamespaces.size();
-        grandNamespacedDirectoryRefs += device.namespacedDirectoryFsIndexRecordRefs.size();
-        grandNamespacedFsIndexRefs += device.namespacedFsIndexRecordRefs.size();
-
-        if (!device.fileRecordNamespaces.empty()) {
-            ++grandIndexesWithNamespaceSidecars;
-
-            if (device.fileRecordNamespaces.size() != device.fileRecords.size()) {
-                ++grandIndexesWithInvalidNamespaceSidecars;
-            }
-        }
-
-        grandFlatTrigrams += trigramStats.postingCount;
-        grandFlatBigrams += bigramStats.postingCount;
-        grandLiveDeltaTrigrams += device.liveDeltaFlatIndex.size();
-        grandLiveDeltaBigrams += device.liveDeltaBigramFlatIndex.size();
-        grandStringBytes += device.stringPool.size();
-        grandLowercaseStringBytes += device.lowercaseStringPool.size();
-        grandLowercaseNameOffsetEntries += device.lowercaseNameOffsetByRecord.size();
-        grandFsIndexStoredRecordRefs += fsIndexStoredRecordRefs;
-        grandFsIndexFullRecordRefs += device.fsIndexFullRefCount();
-        grandFsIndexLiveRecordRefs += device.fsIndexLiveRefCount();
-        grandFsIndexRecordsOmittedBecauseDeleted += fsIndexRecordsOmittedBecauseDeleted;
-        grandFsIndexLiveRecordsChecked += fsIndexKeyWidthStats.liveRecordsChecked;
-        grandFsIndexDeletedRecordsSkippedForWidth += fsIndexKeyWidthStats.deletedRecordsSkipped;
-        grandFsIndexRecordsRequiringUInt64Refs += fsIndexKeyWidthStats.recordsRequiringUInt64Refs;
-        grandMaxFsIndex = std::max<uint64_t>(
-            grandMaxFsIndex,
-            fsIndexKeyWidthStats.maxFsIndex
-        );
-        grandMaxParentFsIndex = std::max<uint64_t>(
-            grandMaxParentFsIndex,
-            fsIndexKeyWidthStats.maxParentFsIndex
-        );
-        grandFsIndexSelectedStorageMatchesLiveRecords =
-            grandFsIndexSelectedStorageMatchesLiveRecords &&
-            fsIndexKeyWidthStats.selectedStorageMatchesLiveRecords;
-        grandExtensionStoredRecordRefs += extensionStoredRecordRefs;
-
-        grandLowercaseValidRecords += lowercaseOpportunity.validRecords;
-        grandLowercaseInvalidStringRefs += lowercaseOpportunity.invalidStringRefs;
-        grandRecordsWithAsciiUppercase += lowercaseOpportunity.recordsWithAsciiUppercase;
-        grandRecordsWithoutAsciiUppercase += lowercaseOpportunity.recordsWithoutAsciiUppercase;
-        grandNameBytesWithAsciiUppercase += lowercaseOpportunity.nameBytesWithAsciiUppercase;
-        grandNameBytesWithoutAsciiUppercase += lowercaseOpportunity.nameBytesWithoutAsciiUppercase;
-        grandAsciiUppercaseByteCount += lowercaseOpportunity.asciiUppercaseByteCount;
-
-        if (device.isReady && device.isSearchable()) {
-            for (uint32_t recordIdx = 0;
-                 recordIdx < static_cast<uint32_t>(device.fileRecords.size());
-                 ++recordIdx) {
-                maxSearchResultsFromReadySearchableDevices +=
-                    device.mountedResultMultiplicity(recordIdx);
-            }
-        }
-
-        out << "Device indexId=" << device.indexId << ":\n";
-        out << "  label: " << device.label << '\n';
-        out << "  deviceId: " << device.deviceId << '\n';
-        out << "  devNode: " << device.devNode << '\n';
-        out << "  fsType: " << device.fsType << '\n';
-        out << "  ready/searchable/mounted: "
-            << (device.isReady ? "true" : "false")
-            << '/'
-            << (device.isSearchable() ? "true" : "false")
-            << '/'
-            << (device.mounted ? "true" : "false")
-            << '\n';
-        out << "  mountPoints: " << device.mountPoints.size() << '\n';
-        out << '\n';
-
-        out << "  vectors:\n";
-        out << "    fileRecords size/capacity: "
-            << device.fileRecords.size()
-            << '/'
-            << device.fileRecords.capacity()
-            << " => "
-            << formatBytes(fileRecordsBytes)
-            << '\n';
-        out << "    fileRecordNamespaces size/capacity: "
-            << device.fileRecordNamespaces.size()
-            << '/'
-            << device.fileRecordNamespaces.capacity()
-            << " => "
-            << formatBytes(fileRecordNamespacesBytes)
-            << '\n';
-        out << "      namespace sidecar valid: "
-            << (device.fileRecordNamespaces.empty() || device.hasFileRecordNamespaces()
-                ? "true"
-                : "false")
-            << '\n';
-        out << "    indexedFsNamespaces size/capacity: "
-            << device.indexedFsNamespaces.size()
-            << '/'
-            << device.indexedFsNamespaces.capacity()
-            << " => "
-            << formatBytes(indexedFsNamespacesBytes)
-            << '\n';
-        out << "    stringPool size/capacity: "
-            << device.stringPool.size()
-            << '/'
-            << device.stringPool.capacity()
-            << " => "
-            << formatBytes(stringPoolBytes)
-            << '\n';
-        out << "    lowercaseStringPool size/capacity: "
-            << device.lowercaseStringPool.size()
-            << '/'
-            << device.lowercaseStringPool.capacity()
-            << " => "
-            << formatBytes(lowercaseStringPoolBytes)
-            << '\n';
-        out << "    lowercaseNameOffsetByRecord size/capacity: "
-            << device.lowercaseNameOffsetByRecord.size()
-            << '/'
-            << device.lowercaseNameOffsetByRecord.capacity()
-            << " => "
-            << formatBytes(lowercaseNameOffsetByRecordBytes)
-            << '\n';
-        out << "      sparse lowercase opportunity:\n";
-        out << "        valid records measured: "
-            << lowercaseOpportunity.validRecords
-            << '\n';
-        out << "        invalid string refs skipped: "
-            << lowercaseOpportunity.invalidStringRefs
-            << '\n';
-        out << "        records with ASCII uppercase: "
-            << lowercaseOpportunity.recordsWithAsciiUppercase
-            << '\n';
-        out << "        records without ASCII uppercase: "
-            << lowercaseOpportunity.recordsWithoutAsciiUppercase
-            << '\n';
-        out << "        ASCII uppercase bytes: "
-            << lowercaseOpportunity.asciiUppercaseByteCount
-            << '\n';
-        out << "        name bytes needing lowercase copy: "
-            << lowercaseOpportunity.nameBytesWithAsciiUppercase
-            << " => "
-            << formatBytes(static_cast<quint64>(lowercaseOpportunity.nameBytesWithAsciiUppercase))
-            << '\n';
-        out << "        name bytes reusable from original stringPool: "
-            << lowercaseOpportunity.nameBytesWithoutAsciiUppercase
-            << " => "
-            << formatBytes(static_cast<quint64>(lowercaseOpportunity.nameBytesWithoutAsciiUppercase))
-            << '\n';
-        out << "        estimated sparse lowercase pool bytes: "
-            << formatBytes(sparseLowercasePoolBytes)
-            << '\n';
-        out << "        estimated saving, pool only: "
-            << formatBytes(lowercasePoolOnlySavingBytes)
-            << '\n';
-        out << "        estimated per-record uint32 metadata: "
-            << formatBytes(perRecordUint32MetadataBytes)
-            << '\n';
-        out << "        estimated saving, pool plus per-record uint32 metadata: "
-            << formatBytes(lowercaseSavingWithPerRecordUint32Bytes)
-            << '\n';
-        out << "    deletedRecordBits words size/capacity: "
-            << device.deletedRecordBits.size()
-            << '/'
-            << device.deletedRecordBits.capacity()
-            << " => "
-            << formatBytes(deletedBitsBytes)
-            << '\n';
-        out << "    trigramRanges size/capacity: "
-            << device.trigramRanges.size()
-            << '/'
-            << device.trigramRanges.capacity()
-            << " => "
-            << formatBytes(trigramRangesBytes)
-            << '\n';
-        out << "    trigramPostings size/capacity: "
-            << device.trigramPostings.size()
-            << '/'
-            << device.trigramPostings.capacity()
-            << " => "
-            << formatBytes(trigramPostingsBytes)
-            << " compressed bytes\n";
-        out << "      trigram posting distribution:\n";
-        out << "        unique trigrams/ranges: "
-            << trigramStats.rangeCount
-            << '\n';
-        out << "        decoded posting entries: "
-            << trigramStats.postingCount
-            << '\n';
-        out << "        posting-list size min/p50/p90/p95/p99/max: "
-            << trigramStats.minPostingListSize
-            << '/'
-            << trigramStats.p50PostingListSize
-            << '/'
-            << trigramStats.p90PostingListSize
-            << '/'
-            << trigramStats.p95PostingListSize
-            << '/'
-            << trigramStats.p99PostingListSize
-            << '/'
-            << trigramStats.maxPostingListSize
-            << '\n';
-        out << "        posting lists with 1 entry: "
-            << trigramStats.postingListsWithOneEntry
-            << '\n';
-        out << "        posting lists with >=1024 entries: "
-            << trigramStats.postingListsWithAtLeast1024Entries
-            << '\n';
-        out << "        posting lists with >=65536 entries: "
-            << trigramStats.postingListsWithAtLeast65536Entries
-            << '\n';
-        out << "        entries in top 10/top 100 largest posting lists: "
-            << trigramStats.top10PostingEntries
-            << '/'
-            << trigramStats.top100PostingEntries
-            << '\n';
-        out << "        raw uint32 posting bytes would be: "
-            << formatBytes(trigramStats.rawUint32PostingBytes)
-            << '\n';
-        out << "        compressed posting saving vs raw uint32: "
-            << formatBytes(trigramStats.compressedPostingSavingBytes)
-            << '\n';
-        out << "      compressed trigram validation:\n";
-        out << "        ranges checked: "
-            << trigramValidationStats.rangesChecked
-            << '\n';
-        out << "        invalid offsets: "
-            << trigramValidationStats.invalidOffsets
-            << '\n';
-        out << "        decode failures: "
-            << trigramValidationStats.decodeFailures
-            << '\n';
-        out << "        non-monotonic lists: "
-            << trigramValidationStats.nonMonotonicLists
-            << '\n';
-        out << "        out-of-range record refs: "
-            << trigramValidationStats.outOfRangeRecordRefs
-            << '\n';
-        out << "        trailing bytes in ranges: "
-            << trigramValidationStats.trailingBytesInRanges
-            << '\n';
-
-        out << "    bigramRanges size/capacity: "
-            << device.bigramRanges.size()
-            << '/'
-            << device.bigramRanges.capacity()
-            << " => "
-            << formatBytes(bigramRangesBytes)
-            << '\n';
-        out << "    bigramPostings size/capacity: "
-            << device.bigramPostings.size()
-            << '/'
-            << device.bigramPostings.capacity()
-            << " => "
-            << formatBytes(bigramPostingsBytes)
-            << " compressed bytes\n";
-        out << "      bigram posting distribution:\n";
-        out << "        unique bigrams/ranges: "
-            << bigramStats.rangeCount
-            << '\n';
-        out << "        decoded posting entries: "
-            << bigramStats.postingCount
-            << '\n';
-        out << "        posting-list size min/p50/p90/p95/p99/max: "
-            << bigramStats.minPostingListSize
-            << '/'
-            << bigramStats.p50PostingListSize
-            << '/'
-            << bigramStats.p90PostingListSize
-            << '/'
-            << bigramStats.p95PostingListSize
-            << '/'
-            << bigramStats.p99PostingListSize
-            << '/'
-            << bigramStats.maxPostingListSize
-            << '\n';
-        out << "        posting lists with 1 entry: "
-            << bigramStats.postingListsWithOneEntry
-            << '\n';
-        out << "        posting lists with >=1024 entries: "
-            << bigramStats.postingListsWithAtLeast1024Entries
-            << '\n';
-        out << "        posting lists with >=65536 entries: "
-            << bigramStats.postingListsWithAtLeast65536Entries
-            << '\n';
-        out << "        entries in top 10/top 100 largest posting lists: "
-            << bigramStats.top10PostingEntries
-            << '/'
-            << bigramStats.top100PostingEntries
-            << '\n';
-        out << "        raw uint32 posting bytes would be: "
-            << formatBytes(bigramStats.rawUint32PostingBytes)
-            << '\n';
-        out << "        compressed posting saving vs raw uint32: "
-            << formatBytes(bigramStats.compressedPostingSavingBytes)
-            << '\n';
-
-        out << "    liveDeltaFlatIndex size/capacity: "
-            << device.liveDeltaFlatIndex.size()
-            << '/'
-            << device.liveDeltaFlatIndex.capacity()
-            << " => "
-            << formatBytes(liveDeltaFlatIndexBytes)
-            << '\n';
-        out << "    liveDeltaBigramFlatIndex size/capacity: "
-            << device.liveDeltaBigramFlatIndex.size()
-            << '/'
-            << device.liveDeltaBigramFlatIndex.capacity()
-            << " => "
-            << formatBytes(liveDeltaBigramFlatIndexBytes)
-            << '\n';
-        out << '\n';
-
-        out << "  maps:\n";
-        out << "    fs-index ref storage: "
-            << (device.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32
-                ? "uint32"
-                : "uint64")
-            << '\n';
-
-        out << "    directoryFsIndexRecordRefs32 size/capacity: "
-            << device.directoryFsIndexRecordRefs32.size()
-            << '/'
-            << device.directoryFsIndexRecordRefs32.capacity()
-            << " => "
-            << formatBytes(directoryFsIndexRecordRefs32Bytes)
-            << '\n';
-        out << "    directoryFsIndexRecordRefs64 size/capacity: "
-            << device.directoryFsIndexRecordRefs64.size()
-            << '/'
-            << device.directoryFsIndexRecordRefs64.capacity()
-            << " => "
-            << formatBytes(directoryFsIndexRecordRefs64Bytes)
-            << '\n';
-        out << "    liveDirectoryFsIndexRecordRefs32 size/capacity: "
-            << device.liveDirectoryFsIndexRecordRefs32.size()
-            << '/'
-            << device.liveDirectoryFsIndexRecordRefs32.capacity()
-            << " => "
-            << formatBytes(liveDirectoryFsIndexRecordRefs32Bytes)
-            << '\n';
-        out << "    liveDirectoryFsIndexRecordRefs64 size/capacity: "
-            << device.liveDirectoryFsIndexRecordRefs64.size()
-            << '/'
-            << device.liveDirectoryFsIndexRecordRefs64.capacity()
-            << " => "
-            << formatBytes(liveDirectoryFsIndexRecordRefs64Bytes)
-            << '\n';
-
-        out << "    fsIndexRecordRefs32 size/capacity: "
-            << device.fsIndexRecordRefs32.size()
-            << '/'
-            << device.fsIndexRecordRefs32.capacity()
-            << " => "
-            << formatBytes(fsIndexRecordRefs32Bytes)
-            << '\n';
-        out << "    fsIndexRecordRefs64 size/capacity: "
-            << device.fsIndexRecordRefs64.size()
-            << '/'
-            << device.fsIndexRecordRefs64.capacity()
-            << " => "
-            << formatBytes(fsIndexRecordRefs64Bytes)
-            << '\n';
-        out << "    liveFsIndexRecordRefs32 size/capacity: "
-            << device.liveFsIndexRecordRefs32.size()
-            << '/'
-            << device.liveFsIndexRecordRefs32.capacity()
-            << " => "
-            << formatBytes(liveFsIndexRecordRefs32Bytes)
-            << '\n';
-        out << "    liveFsIndexRecordRefs64 size/capacity: "
-            << device.liveFsIndexRecordRefs64.size()
-            << '/'
-            << device.liveFsIndexRecordRefs64.capacity()
-            << " => "
-            << formatBytes(liveFsIndexRecordRefs64Bytes)
-            << '\n';
-        out << "    namespacedDirectoryFsIndexRecordRefs size/capacity: "
-            << device.namespacedDirectoryFsIndexRecordRefs.size()
-            << '/'
-            << device.namespacedDirectoryFsIndexRecordRefs.capacity()
-            << " => "
-            << formatBytes(namespacedDirectoryFsIndexRecordRefsBytes)
-            << '\n';
-        out << "    namespacedFsIndexRecordRefs size/capacity: "
-            << device.namespacedFsIndexRecordRefs.size()
-            << '/'
-            << device.namespacedFsIndexRecordRefs.capacity()
-            << " => "
-            << formatBytes(namespacedFsIndexRecordRefsBytes)
-            << '\n';
-        out << "    childRecordOffsets size/capacity: "
-            << device.childRecordOffsets.size()
-            << '/'
-            << device.childRecordOffsets.capacity()
-            << " => "
-            << formatBytes(childRecordOffsetsBytes)
-            << '\n';
-        out << "    childRecordRefs size/capacity: "
-            << device.childRecordRefs.size()
-            << '/'
-            << device.childRecordRefs.capacity()
-            << " => "
-            << formatBytes(childRecordRefsBytes)
-            << '\n';
-        out << "    liveParentRecordRefs size/capacity: "
-            << device.liveParentRecordRefs.size()
-            << '/'
-            << device.liveParentRecordRefs.capacity()
-            << " => "
-            << formatBytes(liveParentRecordRefsBytes)
-            << '\n';
-        out << "      child index built: "
-            << (device.childRecordIndexBuilt ? "true" : "false")
-            << '\n';
-        out << "      child index live/stale delta entries: "
-            << device.childRecordIndexLiveDeltaEntries
-            << '\n';
-        out << "      full refs: "
-            << device.fsIndexFullRefCount()
-            << '\n';
-        out << "      live refs: "
-            << device.fsIndexLiveRefCount()
-            << '\n';
-        out << "      stored record refs total: "
-            << fsIndexStoredRecordRefs
-            << '\n';
-        out << "      records omitted because deleted: "
-            << fsIndexRecordsOmittedBecauseDeleted
-            << '\n';
-        out << "      key width validation:\n";
-        out << "        live records checked: "
-            << fsIndexKeyWidthStats.liveRecordsChecked
-            << '\n';
-        out << "        deleted records skipped: "
-            << fsIndexKeyWidthStats.deletedRecordsSkipped
-            << '\n';
-        out << "        max fsIndex: "
-            << fsIndexKeyWidthStats.maxFsIndex
-            << '\n';
-        out << "        max parentFsIndex: "
-            << fsIndexKeyWidthStats.maxParentFsIndex
-            << '\n';
-        out << "        records requiring uint64 refs: "
-            << fsIndexKeyWidthStats.recordsRequiringUInt64Refs
-            << '\n';
-        out << "        all live refs fit uint32: "
-            << (fsIndexKeyWidthStats.allLiveRefsFitUInt32 ? "true" : "false")
-            << '\n';
-        out << "        selected storage matches live records: "
-            << (fsIndexKeyWidthStats.selectedStorageMatchesLiveRecords ? "true" : "false")
-            << '\n';
-        out << "      lookup scratch size/capacity: "
-            << device.fsIndexLookupScratch.size()
-            << '/'
-            << device.fsIndexLookupScratch.capacity()
-            << " => "
-            << formatBytes(vectorCapacityBytes(device.fsIndexLookupScratch))
-            << '\n';
-
-        out << "    recordsByExtension entries/buckets: "
-            << device.recordsByExtension.size()
-            << '/'
-            << device.recordsByExtension.bucket_count()
-            << '\n';
-        writeUnorderedMapOverheadEstimate(
-            out,
-            device.recordsByExtension,
-            QStringLiteral("      ")
-        );
-        out << "      stored record refs: " << extensionStoredRecordRefs << '\n';
-        out << "      extensionIndexEntryCount: " << device.extensionIndexEntryCount << '\n';
-        out << "      extensionIndexLiveDeltaEntries: " << device.extensionIndexLiveDeltaEntries << '\n';
-        out << "      vector object bytes: " << formatBytes(extensionVectorObjectBytes) << '\n';
-        out << "      vector storage bytes: " << formatBytes(extensionVectorStorageBytes) << '\n';
-        out << '\n';
-
-        out << "  approximate subtotal:\n";
-        out << "    vector capacity bytes: " << formatBytes(deviceVectorBytes) << '\n';
-        out << "    hash payload bytes, excluding allocator/node overhead: "
-            << formatBytes(deviceApproxHashPayloadBytes)
-            << '\n';
-        out << "    hash bucket bytes: " << formatBytes(deviceApproxHashBucketBytes) << '\n';
-        out << "    estimated hash node overhead, assuming 24 bytes per node: "
-            << formatBytes(deviceEstimatedHashNodeOverhead24Bytes)
-            << '\n';
-        out << "    rough accounted subtotal: "
-            << formatBytes(deviceVectorBytes + deviceApproxHashPayloadBytes + deviceApproxHashBucketBytes)
-            << '\n';
-        out << "    rough subtotal including 24-byte/node hash overhead estimate: "
-            << formatBytes(
-                deviceVectorBytes +
-                deviceApproxHashPayloadBytes +
-                deviceApproxHashBucketBytes +
-                deviceEstimatedHashNodeOverhead24Bytes
-            )
-            << "\n\n";
-    }
-
-    out << "Grand totals:\n";
-    out << "  file records: " << grandRecords << '\n';
-    out << "  fileRecordNamespace entries: "
-        << grandFileRecordNamespaceEntries
-        << '\n';
-    out << "  indexed filesystem namespaces: "
-        << grandIndexedFsNamespaces
-        << '\n';
-    out << "  indexes with namespace sidecars: "
-        << grandIndexesWithNamespaceSidecars
-        << '\n';
-    out << "  indexes with invalid namespace sidecars: "
-        << grandIndexesWithInvalidNamespaceSidecars
-        << '\n';
-    out << "  namespaced directory fs-index refs: "
-        << grandNamespacedDirectoryRefs
-        << '\n';
-    out << "  namespaced fs-index refs: "
-        << grandNamespacedFsIndexRefs
-        << '\n';
-    out << "  stringPool bytes used: " << grandStringBytes << '\n';
-    out << "  lowercaseStringPool bytes used: " << grandLowercaseStringBytes << '\n';
-    out << "  lowercaseNameOffsetByRecord entries: "
-        << grandLowercaseNameOffsetEntries
-        << '\n';
-    out << "  trigram posting entries: " << grandFlatTrigrams << '\n';
-    out << "  compressed trigram posting capacity bytes: "
-        << formatBytes(grandTrigramPostingsCapacityBytes)
-        << '\n';
-    out << "  raw uint32 trigram posting bytes would be: "
-        << formatBytes(grandRawUint32TrigramPostingBytes)
-        << '\n';
-    out << "  compressed trigram posting saving vs raw uint32: "
-        << formatBytes(
-            grandRawUint32TrigramPostingBytes > grandTrigramPostingsCapacityBytes
-                ? grandRawUint32TrigramPostingBytes - grandTrigramPostingsCapacityBytes
-                : 0
-        )
-        << '\n';
-    out << "  compressed trigram validation:\n";
-    out << "    ranges checked: "
-        << grandCompressedTrigramRangesChecked
-        << '\n';
-    out << "    invalid offsets: "
-        << grandCompressedTrigramInvalidOffsets
-        << '\n';
-    out << "    decode failures: "
-        << grandCompressedTrigramDecodeFailures
-        << '\n';
-    out << "    non-monotonic lists: "
-        << grandCompressedTrigramNonMonotonicLists
-        << '\n';
-    out << "    out-of-range record refs: "
-        << grandCompressedTrigramOutOfRangeRecordRefs
-        << '\n';
-    out << "    trailing bytes in ranges: "
-        << grandCompressedTrigramTrailingBytesInRanges
-        << '\n';
-    out << "  live delta trigram entries: " << grandLiveDeltaTrigrams << '\n';
-    out << "  bigram posting entries: " << grandFlatBigrams << '\n';
-    out << "  compressed bigram posting capacity bytes: "
-        << formatBytes(grandBigramPostingsCapacityBytes)
-        << '\n';
-    out << "  raw uint32 bigram posting bytes would be: "
-        << formatBytes(grandRawUint32BigramPostingBytes)
-        << '\n';
-    out << "  compressed bigram posting saving vs raw uint32: "
-        << formatBytes(
-            grandRawUint32BigramPostingBytes > grandBigramPostingsCapacityBytes
-                ? grandRawUint32BigramPostingBytes - grandBigramPostingsCapacityBytes
-                : 0
-        )
-        << '\n';
-    out << "  live delta bigram entries: " << grandLiveDeltaBigrams << '\n';
-    out << "  fs-index stored record refs: " << grandFsIndexStoredRecordRefs << '\n';
-    out << "  fs-index full refs: " << grandFsIndexFullRecordRefs << '\n';
-    out << "  fs-index live refs: " << grandFsIndexLiveRecordRefs << '\n';
-    out << "  fs-index records omitted because deleted: "
-        << grandFsIndexRecordsOmittedBecauseDeleted
-        << '\n';
-    out << "  fs-index key width validation:\n";
-    out << "    live records checked: "
-        << grandFsIndexLiveRecordsChecked
-        << '\n';
-    out << "    deleted records skipped: "
-        << grandFsIndexDeletedRecordsSkippedForWidth
-        << '\n';
-    out << "    max fsIndex: "
-        << grandMaxFsIndex
-        << '\n';
-    out << "    max parentFsIndex: "
-        << grandMaxParentFsIndex
-        << '\n';
-    out << "    records requiring uint64 refs: "
-        << grandFsIndexRecordsRequiringUInt64Refs
-        << '\n';
-    out << "    all live refs fit uint32: "
-        << (grandFsIndexRecordsRequiringUInt64Refs == 0 ? "true" : "false")
-        << '\n';
-    out << "    selected storage matches live records: "
-        << (grandFsIndexSelectedStorageMatchesLiveRecords ? "true" : "false")
-        << '\n';
-    out << "  extension stored record refs: " << grandExtensionStoredRecordRefs << '\n';
-    out << "  vector capacity bytes: " << formatBytes(grandVectorBytes) << '\n';
-    out << "  hash payload bytes, excluding allocator/node overhead: "
-        << formatBytes(grandApproxHashPayloadBytes)
-        << '\n';
-    out << "  hash bucket bytes: " << formatBytes(grandApproxHashBucketBytes) << '\n';
-    out << "  estimated hash node overhead, assuming 24 bytes per node: "
-        << formatBytes(grandEstimatedHashNodeOverhead24Bytes)
-        << '\n';
-    out << "  rough accounted index subtotal: "
-        << formatBytes(grandVectorBytes + grandApproxHashPayloadBytes + grandApproxHashBucketBytes)
-        << '\n';
-    out << "  rough index subtotal including 24-byte/node hash overhead estimate: "
-        << formatBytes(
-            grandVectorBytes +
-            grandApproxHashPayloadBytes +
-            grandApproxHashBucketBytes +
-            grandEstimatedHashNodeOverhead24Bytes
-        )
-        << '\n';
-
-    out << '\n';
-    out << "  per-record averages:\n";
-    out << "    stringPool used bytes per record: "
-        << formatBytesPerItem(grandStringBytes, grandRecords)
-        << '\n';
-    out << "    lowercaseStringPool used bytes per record: "
-        << formatBytesPerItem(grandLowercaseStringBytes, grandRecords)
-        << '\n';
-    out << "    trigram postings per record: ";
-
-    if (grandRecords == 0) {
-        out << "n/a\n";
-    } else {
-        out << QStringLiteral("%1")
-            .arg(
-                static_cast<double>(grandFlatTrigrams) /
-                static_cast<double>(grandRecords),
-                0,
-                'f',
-                2
-            )
-            << '\n';
-    }
-
-    out << "    bigram postings per record: ";
-
-    if (grandRecords == 0) {
-        out << "n/a\n";
-    } else {
-        out << QStringLiteral("%1")
-            .arg(
-                static_cast<double>(grandFlatBigrams) /
-                static_cast<double>(grandRecords),
-                0,
-                'f',
-                2
-            )
-            << '\n';
-    }
-
-    out << "    vector capacity bytes per record: "
-        << formatBytesPerItem(grandVectorBytes, grandRecords)
-        << '\n';
-    out << "    rough accounted index bytes per record: "
-        << formatBytesPerItem(
-            grandVectorBytes + grandApproxHashPayloadBytes + grandApproxHashBucketBytes,
-            grandRecords
-        )
-        << '\n';
-    out << "    rough index bytes per record including 24-byte/node hash overhead estimate: "
-        << formatBytesPerItem(
-            grandVectorBytes +
-            grandApproxHashPayloadBytes +
-            grandApproxHashBucketBytes +
-            grandEstimatedHashNodeOverhead24Bytes,
-            grandRecords
-        )
-        << '\n';
-
-    const quint64 grandSparseLowercasePoolBytes =
-        static_cast<quint64>(grandNameBytesWithAsciiUppercase);
-
-    const quint64 grandLowercasePoolCurrentBytes =
-        static_cast<quint64>(grandLowercaseStringBytes);
-
-    const quint64 grandOldFullLowercaseMirrorBytes =
-        static_cast<quint64>(
-            grandNameBytesWithAsciiUppercase +
-            grandNameBytesWithoutAsciiUppercase
-        );
-
-    const quint64 grandLowercasePoolOnlySavingBytes =
-        grandOldFullLowercaseMirrorBytes > grandLowercasePoolCurrentBytes
-            ? grandOldFullLowercaseMirrorBytes - grandLowercasePoolCurrentBytes
-            : 0;
-
-    const quint64 grandPerRecordUint32MetadataBytes =
-        static_cast<quint64>(grandRecords) * sizeof(uint32_t);
-
-    const quint64 grandSparseLowercaseWithPerRecordUint32Bytes =
-        grandLowercasePoolCurrentBytes + grandPerRecordUint32MetadataBytes;
-
-    const quint64 grandLowercaseSavingWithPerRecordUint32Bytes =
-        grandOldFullLowercaseMirrorBytes > grandSparseLowercaseWithPerRecordUint32Bytes
-            ? grandOldFullLowercaseMirrorBytes - grandSparseLowercaseWithPerRecordUint32Bytes
-            : 0;
-
-    out << '\n';
-    out << "  sparse lowercase pool opportunity:\n";
-    out << "    valid records measured: "
-        << grandLowercaseValidRecords
-        << '\n';
-    out << "    invalid string refs skipped: "
-        << grandLowercaseInvalidStringRefs
-        << '\n';
-    out << "    records with ASCII uppercase: "
-        << grandRecordsWithAsciiUppercase
-        << '\n';
-    out << "    records without ASCII uppercase: "
-        << grandRecordsWithoutAsciiUppercase
-        << '\n';
-    out << "    ASCII uppercase bytes: "
-        << grandAsciiUppercaseByteCount
-        << '\n';
-    out << "    name bytes needing lowercase copy: "
-        << grandNameBytesWithAsciiUppercase
-        << " => "
-        << formatBytes(static_cast<quint64>(grandNameBytesWithAsciiUppercase))
-        << '\n';
-    out << "    name bytes reusable from original stringPool: "
-        << grandNameBytesWithoutAsciiUppercase
-        << " => "
-        << formatBytes(static_cast<quint64>(grandNameBytesWithoutAsciiUppercase))
-        << '\n';
-    out << "    current sparse lowercaseStringPool used bytes: "
-        << formatBytes(grandLowercasePoolCurrentBytes)
-        << '\n';
-    out << "    measured name bytes requiring lowercase copies: "
-        << formatBytes(grandSparseLowercasePoolBytes)
-        << '\n';
-    out << "    old full lowercase mirror would have used: "
-        << formatBytes(
-            static_cast<quint64>(
-                grandNameBytesWithAsciiUppercase +
-                grandNameBytesWithoutAsciiUppercase
-            )
-        )
-        << '\n';
-    out << "    estimated saving vs old full lowercase mirror, pool only: "
-        << formatBytes(grandLowercasePoolOnlySavingBytes)
-        << '\n';
-    out << "    estimated per-record uint32 metadata: "
-        << formatBytes(grandPerRecordUint32MetadataBytes)
-        << '\n';
-    out << "    estimated saving, pool plus per-record uint32 metadata: "
-        << formatBytes(grandLowercaseSavingWithPerRecordUint32Bytes)
-        << '\n';
-
-    out << '\n';
-    out << "  search result handle what-if for ready/searchable indexes:\n";
-    out << "    max result handles: " << maxSearchResultsFromReadySearchableDevices << '\n';
-    out << "    at current sizeof(RecordHandle) "
-        << sizeof(RecordHandle)
-        << " bytes: "
-        << formatBytes(
-            static_cast<quint64>(maxSearchResultsFromReadySearchableDevices) *
-            sizeof(RecordHandle)
-        )
-        << '\n';
-    out << "    if handles were 16 bytes: "
-        << formatBytes(static_cast<quint64>(maxSearchResultsFromReadySearchableDevices) * 16)
-        << " (saving "
-        << formatBytes(
-            static_cast<quint64>(maxSearchResultsFromReadySearchableDevices) *
-            (16 - sizeof(RecordHandle))
-        )
-        << " at current size)\n";
-    out << "    if handles were 12 bytes: "
-        << formatBytes(static_cast<quint64>(maxSearchResultsFromReadySearchableDevices) * 12)
-        << " (saving "
-        << formatBytes(
-            sizeof(RecordHandle) < 12
-                ? static_cast<quint64>(maxSearchResultsFromReadySearchableDevices) *
-                  (12 - sizeof(RecordHandle))
-                : 0
-        )
-        << " at current size)\n";
-
-    return text;
-}
-
-std::vector<IndexSummary> IndexController::indexSummaries() const
-{
-    std::vector<IndexSummary> summaries;
-    SavedIndexInfoProvider savedIndexInfoProvider;
-
-    {
-        std::shared_lock lock(indexMutex_);
-
-        summaries.reserve(indexByIndexId_.size());
-
-        for (const auto& [indexId, deviceIndexPtr] : indexByIndexId_) {
-            Q_UNUSED(indexId);
-
-            if (!deviceIndexPtr) {
-                continue;
-            }
-
-            const DeviceIndex& device = *deviceIndexPtr;
-
-            qsizetype deletedRecordCount = 0;
-            for (uint32_t recordIdx = 0;
-                 recordIdx < static_cast<uint32_t>(device.fileRecords.size());
-                 ++recordIdx) {
-                if (device.isDeletedRecord(recordIdx)) {
-                    ++deletedRecordCount;
-                }
-            }
-
-            QString displayName = device.primaryMountPoint.trimmed();
-
-            if (displayName.isEmpty()) {
-                displayName = device.label.trimmed();
-            }
-
-            if (displayName.isEmpty()) {
-                displayName = device.devNode.trimmed();
-            }
-
-            if (displayName.isEmpty()) {
-                displayName = device.deviceId.trimmed();
-            }
-
-            summaries.push_back(IndexSummary{
-                .indexId = device.indexId,
-                .deviceId = device.deviceId,
-                .displayName = displayName,
-                .label = device.label,
-                .devNode = device.devNode,
-                .fsType = device.fsType,
-                .primaryMountPoint = device.primaryMountPoint,
-                .mountPoints = device.mountPoints,
-                .lastIndexedTime = device.lastIndexedTime,
-                .lastUpdatedTime = device.lastUpdatedTime,
-                .recordCount = static_cast<qsizetype>(device.fileRecords.size()),
-                .deletedRecordCount = deletedRecordCount,
-                .ready = device.isReady,
-                .mounted = device.mounted,
-                .searchable = device.isSearchable(),
-                .showOfflineResults = device.showOfflineResults,
-                .staleReasons = device.staleReasons,
-                .stale = hasAnyIndexStaleReason(device.staleReasons),
-            });
-        }
-
-        savedIndexInfoProvider = savedIndexInfoProvider_;
-    }
-
-    for (IndexSummary& summary : summaries) {
-        if (!savedIndexInfoProvider || summary.deviceId.isEmpty()) {
-            continue;
-        }
-
-        const SavedIndexInfo savedInfo = savedIndexInfoProvider(summary.deviceId);
-
-        summary.savedIndexAvailable = savedInfo.available;
-        summary.savedIndexSizeBytes = savedInfo.sizeBytes;
-        summary.savedIndexModifiedAt = savedInfo.modifiedAt;
-    }
-
-    std::ranges::sort(
-        summaries,
-        [](const IndexSummary& lhs, const IndexSummary& rhs) {
-            return lhs.displayName.localeAwareCompare(rhs.displayName) < 0;
-        }
-    );
-
-    return summaries;
-}
-
-bool IndexController::contains(std::string_view haystack, std::string_view needle) {
-    if (needle.empty()) {
-        return true;
-    }
-
-    auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
-        [](char ch1, char ch2) {
-            return ch1 == ch2;
-        }
-    );
-
-    return it != haystack.end();
-}
-
-std::string IndexController::normalizeExtensionToken(std::string_view extension)
-{
-    while (!extension.empty() && extension.front() == '.') {
-        extension.remove_prefix(1);
-    }
-
-    std::string out;
-    out.reserve(extension.size());
-
-    for (const unsigned char c : extension) {
-        if (std::isspace(c) || c == ';' || c == ',') {
-            continue;
-        }
-
-        out.push_back(static_cast<char>(std::tolower(c)));
-    }
-
-    return out;
-}
-
-std::string_view IndexController::finalExtension(std::string_view lowercaseFileName)
-{
-    if (lowercaseFileName.empty()) {
-        return {};
-    }
-
-    const std::size_t dotPos = lowercaseFileName.rfind('.');
-    if (dotPos == std::string_view::npos) {
-        return {};
-    }
-
-    // Treat ".bashrc" as extensionless.
-    if (dotPos == 0) {
-        return {};
-    }
-
-    // Treat "file." as extensionless.
-    if (dotPos + 1 >= lowercaseFileName.size()) {
-        return {};
-    }
-
-    return lowercaseFileName.substr(dotPos + 1);
-}
-
-bool IndexController::matchesFileExtensionFilter(
-    const FileRecord& record,
-    std::string_view lowercaseFileName,
-    const ExtensionSet& extensions
-) {
-    if (extensions.empty()) {
-        return true;
-    }
-
-    // Extension filters apply to files only. A directory named "Videos.mp4"
-    // should not match ext:mp4.
-    if ((record.flags & FileRecord_IsDir) != 0) {
-        return false;
-    }
-
-    const std::string_view extension = finalExtension(lowercaseFileName);
-    if (extension.empty()) {
-        return false;
-    }
-
-    for (const std::string& requestedExtension : extensions) {
-        if (requestedExtension.empty()) {
-            continue;
-        }
-
-        if (!extensionTokenHasCompoundSuffix(requestedExtension)) {
-            if (extension == requestedExtension) {
-                return true;
-            }
-
-            continue;
-        }
-
-        const std::string_view indexedExtension =
-            indexedExtensionForFilterToken(requestedExtension);
-
-        if (indexedExtension.empty() || extension != indexedExtension) {
-            continue;
-        }
-
-        // "tar.gz" should match "archive.tar.gz" and "backup.archive.tar.gz",
-        // but should not match "archive.gz".
-        if (lowercaseFileName.size() <= requestedExtension.size()) {
-            continue;
-        }
-
-        const std::size_t suffixStart =
-            lowercaseFileName.size() - requestedExtension.size();
-
-        if (lowercaseFileName[suffixStart - 1] == '.' &&
-            lowercaseFileName.substr(suffixStart) == requestedExtension) {
+            out = {};
+            out.minInclusive = *from;
+            out.maxExclusive = now + 1;
             return true;
         }
     }
 
-    return false;
-}
-
-std::size_t IndexController::maxSearchResultCount() const
-{
-    std::shared_lock lock(indexMutex_);
-
-    std::size_t total = 0;
-
-    for (const auto& [indexId, indexPtr] : indexByIndexId_) {
-        Q_UNUSED(indexId);
-
-        if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
-            continue;
+    // Long units ("2days", "3hours") are only shorthand for a digit count.
+    // "today"/"yesterday" are handled above; words merely ending in "day"
+    // must not be rewritten into a bogus numeric form.
+    for (const auto &[suffix,shortUnit] : std::array<std::pair<std::string_view,char>,4>{{{"days",'d'},{"day",'d'},{"hours",'h'},{"hour",'h'}}})
+        if (expression.size() > suffix.size() && expression.ends_with(suffix)) {
+            const auto count = expression.substr(0,expression.size()-suffix.size());
+            if (!std::all_of(count.begin(),count.end(),[](unsigned char c){return c >= '0' && c <= '9';}))
+                return false;
+            auto shortExpression = std::string(count)+shortUnit;
+            return parseModifiedFilter(shortExpression,out);
         }
 
-        if (indexPtr->mountPoints.isEmpty()) {
-            total += indexPtr->fileRecords.size();
-            continue;
+    if (expression.size() >= 2 && expression.back() == 'h') {
+        quint64 hours = 0;
+        if (!parseUnsignedDecimal(expression.substr(0, expression.size() - 1), hours) ||
+            hours > static_cast<quint64>(std::numeric_limits<int>::max())) {
+            return false;
         }
 
-        const std::size_t mountPointCount = static_cast<std::size_t>(
-            std::min<int>(
-                indexPtr->mountPoints.size(),
-                std::numeric_limits<uint8_t>::max()
-            )
-        );
+        const qint64 now = QDateTime::currentSecsSinceEpoch();
+        const qint64 seconds = static_cast<qint64>(hours) * 3600;
 
-        if (!indexPtr->usesNamespaceAwareMountExpansion()) {
-            total += indexPtr->fileRecords.size() * mountPointCount;
-            continue;
+        out = {};
+        out.minInclusive = now - seconds;
+        // Timestamps have second precision; include the current second.
+        out.maxExclusive = now + 1;
+        return true;
+    }
+
+    if (expression.size() >= 2 && expression.back() == 'd') {
+        quint64 days = 0;
+        if (!parseUnsignedDecimal(expression.substr(0, expression.size() - 1), days) ||
+            days > static_cast<quint64>(std::numeric_limits<int>::max())) {
+            return false;
         }
 
-        for (uint32_t recordIdx = 0;
-             recordIdx < static_cast<uint32_t>(indexPtr->fileRecords.size());
-             ++recordIdx) {
-            total += indexPtr->mountedResultMultiplicity(recordIdx);
+        const std::optional<qint64> start = localStartOfDaySecs(today.addDays(-static_cast<int>(days)));
+
+        if (!start) {
+            return false;
         }
+
+        out = {};
+        out.minInclusive = *start;
+        out.maxExclusive = QDateTime::currentSecsSinceEpoch() + 1;
+        return true;
     }
 
-    return total;
-}
+    qint64 start = 0;
+    qint64 end = 0;
 
-quint8 IndexController::fileRecordFlagsFromLiveUpdateOperation(
-    const LiveUpdateOperation& operation)
-{
-    quint8 flags = 0;
-
-    if (operation.isDirectory) {
-        flags |= FileRecord_IsDir;
-    }
-
-    if (operation.isSymlink) {
-        flags |= FileRecord_IsSymlink;
-    }
-
-    return flags;
-}
-
-void IndexController::updateFileRecordMetadataFromLiveUpdateOperation(
-    FileRecord& record,
-    const LiveUpdateOperation& operation)
-{
-    record.size = operation.size;
-    record.modificationTime = operation.modificationTime;
-    record.flags = fileRecordFlagsFromLiveUpdateOperation(operation);
-}
-
-uint32_t IndexController::appendSparseLowercaseName(
-    DeviceIndex& deviceIndex,
-    std::string_view name)
-{
-    bool hasAsciiUppercase = false;
-
-    for (const unsigned char c : name) {
-        if (c >= 'A' && c <= 'Z') {
-            hasAsciiUppercase = true;
-            break;
-        }
-    }
-
-    if (!hasAsciiUppercase) {
-        return DeviceIndex::NoLowercaseNameOverride;
-    }
-
-    const uint32_t lowercaseOffset =
-        static_cast<uint32_t>(deviceIndex.lowercaseStringPool.size());
-
-    deviceIndex.lowercaseStringPool.reserve(
-        deviceIndex.lowercaseStringPool.size() + name.size()
-    );
-
-    for (const unsigned char c : name) {
-        deviceIndex.lowercaseStringPool.push_back(
-            (c >= 'A' && c <= 'Z')
-                ? static_cast<char>(c | 32)
-                : static_cast<char>(c)
-        );
-    }
-
-    return lowercaseOffset;
-}
-
-bool IndexController::appendTrigramsForRecord(
-    DeviceIndex& deviceIndex,
-    uint32_t recordIdx,
-    std::vector<TrigramEntry>& targetIndex)
-{
-    if (recordIdx >= deviceIndex.fileRecords.size()) {
+    if (!parseIsoDateDayRange(expression, start, end)) {
         return false;
     }
 
-    const FileRecord& record = deviceIndex.fileRecords[recordIdx];
-
-    if (record.nameLen < 3) {
-        return false;
-    }
-
-    const std::string_view name = deviceIndex.lowercaseRecordName(record, recordIdx);
-
-    if (name.size() < 3) {
-        return false;
-    }
-
-    std::vector<uint32_t> uniqueTrigrams;
-    uniqueTrigrams.reserve(name.size() - 2);
-
-    for (std::size_t i = 0; i <= name.size() - 3; ++i) {
-        const uint32_t trigram =
-            (static_cast<uint32_t>(static_cast<unsigned char>(name[i])) << 16) |
-            (static_cast<uint32_t>(static_cast<unsigned char>(name[i + 1])) << 8) |
-            static_cast<uint32_t>(static_cast<unsigned char>(name[i + 2]));
-
-        uniqueTrigrams.push_back(trigram);
-    }
-
-    std::sort(uniqueTrigrams.begin(), uniqueTrigrams.end());
-
-    uniqueTrigrams.erase(
-        std::unique(uniqueTrigrams.begin(), uniqueTrigrams.end()),
-        uniqueTrigrams.end()
-    );
-
-    if (uniqueTrigrams.empty()) {
-        return false;
-    }
-
-    targetIndex.reserve(targetIndex.size() + uniqueTrigrams.size());
-
-    for (const uint32_t trigram : uniqueTrigrams) {
-        targetIndex.push_back({
-            trigram,
-            recordIdx
-        });
-    }
-
+    out = {};
+    out.minInclusive = start;
+    out.maxExclusive = end;
     return true;
 }
 
-bool IndexController::appendBigramsForRecord(
-    DeviceIndex& deviceIndex,
-    uint32_t recordIdx,
-    std::vector<BigramEntry>& targetIndex)
-{
-    if (recordIdx >= deviceIndex.fileRecords.size()) {
+bool recordMatchesStructuredFilters(const FileRecord &record,
+                                    const IndexController::ParsedSearchQuery &parsedQuery) {
+    if (parsedQuery.invalidStructuredFilter) {
         return false;
     }
 
-    const FileRecord& record = deviceIndex.fileRecords[recordIdx];
-
-    if (record.nameLen < 2) {
-        return false;
-    }
-
-    const std::string_view name = deviceIndex.lowercaseRecordName(record, recordIdx);
-
-    if (name.size() < 2) {
-        return false;
-    }
-
-    std::vector<uint32_t> uniqueBigrams;
-    uniqueBigrams.reserve(name.size() - 1);
-
-    for (std::size_t i = 0; i <= name.size() - 2; ++i) {
-        uniqueBigrams.push_back(makeBigram(name, i));
-    }
-
-    std::sort(uniqueBigrams.begin(), uniqueBigrams.end());
-
-    uniqueBigrams.erase(
-        std::unique(uniqueBigrams.begin(), uniqueBigrams.end()),
-        uniqueBigrams.end()
-    );
-
-    if (uniqueBigrams.empty()) {
-        return false;
-    }
-
-    targetIndex.reserve(targetIndex.size() + uniqueBigrams.size());
-
-    for (const uint32_t bigram : uniqueBigrams) {
-        targetIndex.push_back({
-            bigram,
-            recordIdx
-        });
-    }
-
-    return true;
-}
-
-bool IndexController::shouldRebuildTrigramIndexAfterLiveUpdates(const DeviceIndex& deviceIndex)
-{
-    if (deviceIndex.liveDeltaFlatIndex.empty()) {
-        return false;
-    }
-
-    static constexpr std::size_t LiveDeltaRebuildMinEntries = 100'000;
-    static constexpr std::size_t LiveDeltaRebuildRatioDivisor = 10;
-
-    if (deviceIndex.liveDeltaFlatIndex.size() < LiveDeltaRebuildMinEntries) {
-        return false;
-    }
-
-    const std::size_t mainPostingCount =
-        totalDecodedTrigramPostingCount(deviceIndex.trigramRanges);
-
-    if (mainPostingCount == 0) {
-        return true;
-    }
-
-    return deviceIndex.liveDeltaFlatIndex.size() >=
-           mainPostingCount / LiveDeltaRebuildRatioDivisor;
-}
-
-bool IndexController::shouldRebuildBigramIndexAfterLiveUpdates(const DeviceIndex& deviceIndex)
-{
-    if (deviceIndex.liveDeltaBigramFlatIndex.empty()) {
-        return false;
-    }
-
-    static constexpr std::size_t LiveDeltaRebuildMinEntries = 100'000;
-    static constexpr std::size_t LiveDeltaRebuildRatioDivisor = 10;
-
-    if (deviceIndex.liveDeltaBigramFlatIndex.size() < LiveDeltaRebuildMinEntries) {
-        return false;
-    }
-
-    const std::size_t mainPostingCount =
-        totalDecodedTrigramPostingCount(deviceIndex.bigramRanges);
-
-    if (mainPostingCount == 0) {
-        return true;
-    }
-
-    return deviceIndex.liveDeltaBigramFlatIndex.size() >=
-           mainPostingCount / LiveDeltaRebuildRatioDivisor;
-}
-
-void IndexController::rebuildTrigramIndexAfterLiveUpdates(DeviceIndex& deviceIndex)
-{
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Rebuilding compact trigram index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " ranges=" << deviceIndex.trigramRanges.size()
-              << " compressedPostingBytes=" << deviceIndex.trigramPostings.size()
-              << " liveDeltaFlatIndex=" << deviceIndex.liveDeltaFlatIndex.size()
-              << "\n";
-#endif
-
-    std::vector<TrigramEntry> rebuiltIndex;
-
-    std::size_t estimatedTrigrams = 0;
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
-        }
-
-        const std::string_view name = deviceIndex.lowercaseRecordName(recordIdx);
-        if (name.size() >= 3) {
-            estimatedTrigrams += name.size() - 2;
-        }
-    }
-
-    rebuiltIndex.reserve(estimatedTrigrams);
-
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
-        }
-
-        appendTrigramsForRecord(deviceIndex, recordIdx, rebuiltIndex);
-    }
-
-    static constexpr std::size_t ParallelSortThreshold = 500;
-
-    if (rebuiltIndex.size() >= ParallelSortThreshold) {
-        std::sort(
-            std::execution::par,
-            rebuiltIndex.begin(),
-            rebuiltIndex.end()
-        );
-    } else {
-        std::sort(
-            rebuiltIndex.begin(),
-            rebuiltIndex.end()
-        );
-    }
-
-    auto last = std::unique(
-        rebuiltIndex.begin(),
-        rebuiltIndex.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
-        }
-    );
-
-    rebuiltIndex.erase(last, rebuiltIndex.end());
-
-    buildCompactTrigramIndexFromSortedEntries(
-        rebuiltIndex,
-        deviceIndex.trigramRanges,
-        deviceIndex.trigramPostings
-    );
-
-    deviceIndex.liveDeltaFlatIndex.clear();
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Finished rebuilding compact trigram index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " ranges=" << deviceIndex.trigramRanges.size()
-              << " compressedPostingBytes=" << deviceIndex.trigramPostings.size()
-              << "\n";
-#endif
-}
-
-void IndexController::rebuildBigramIndexAfterLiveUpdates(DeviceIndex& deviceIndex)
-{
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Rebuilding compact bigram index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " ranges=" << deviceIndex.bigramRanges.size()
-              << " compressedPostingBytes=" << deviceIndex.bigramPostings.size()
-              << " liveDeltaBigramFlatIndex=" << deviceIndex.liveDeltaBigramFlatIndex.size()
-              << "\n";
-#endif
-
-    std::vector<BigramEntry> rebuiltIndex;
-
-    std::size_t estimatedBigrams = 0;
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
-        }
-
-        const std::string_view name = deviceIndex.lowercaseRecordName(recordIdx);
-        if (name.size() >= 2) {
-            estimatedBigrams += name.size() - 1;
-        }
-    }
-
-    rebuiltIndex.reserve(estimatedBigrams);
-
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
-        }
-
-        appendBigramsForRecord(deviceIndex, recordIdx, rebuiltIndex);
-    }
-
-    static constexpr std::size_t ParallelSortThreshold = 500;
-
-    if (rebuiltIndex.size() >= ParallelSortThreshold) {
-        std::sort(
-            std::execution::par,
-            rebuiltIndex.begin(),
-            rebuiltIndex.end()
-        );
-    } else {
-        std::sort(
-            rebuiltIndex.begin(),
-            rebuiltIndex.end()
-        );
-    }
-
-    auto last = std::unique(
-        rebuiltIndex.begin(),
-        rebuiltIndex.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
-        }
-    );
-
-    rebuiltIndex.erase(last, rebuiltIndex.end());
-
-    buildCompactBigramIndexFromSortedEntries(
-        rebuiltIndex,
-        deviceIndex.bigramRanges,
-        deviceIndex.bigramPostings
-    );
-
-    deviceIndex.liveDeltaBigramFlatIndex.clear();
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Finished rebuilding compact bigram index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " ranges=" << deviceIndex.bigramRanges.size()
-              << " compressedPostingBytes=" << deviceIndex.bigramPostings.size()
-              << "\n";
-#endif
-}
-
-void IndexController::sortLiveUpdateTrigramIndex(DeviceIndex& deviceIndex)
-{
-    if (deviceIndex.liveDeltaFlatIndex.size() < 2) {
-        return;
-    }
-
-    static constexpr std::size_t ParallelSortThreshold = 500;
-
-    if (deviceIndex.liveDeltaFlatIndex.size() >= ParallelSortThreshold) {
-        std::sort(
-            std::execution::par,
-            deviceIndex.liveDeltaFlatIndex.begin(),
-            deviceIndex.liveDeltaFlatIndex.end()
-        );
-    } else {
-        std::sort(
-            deviceIndex.liveDeltaFlatIndex.begin(),
-            deviceIndex.liveDeltaFlatIndex.end()
-        );
-    }
-
-    auto last = std::unique(
-        deviceIndex.liveDeltaFlatIndex.begin(),
-        deviceIndex.liveDeltaFlatIndex.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
-        }
-    );
-
-    deviceIndex.liveDeltaFlatIndex.erase(last, deviceIndex.liveDeltaFlatIndex.end());
-}
-
-void IndexController::sortLiveUpdateBigramIndex(DeviceIndex& deviceIndex)
-{
-    if (deviceIndex.liveDeltaBigramFlatIndex.size() < 2) {
-        return;
-    }
-
-    static constexpr std::size_t ParallelSortThreshold = 500;
-
-    if (deviceIndex.liveDeltaBigramFlatIndex.size() >= ParallelSortThreshold) {
-        std::sort(
-            std::execution::par,
-            deviceIndex.liveDeltaBigramFlatIndex.begin(),
-            deviceIndex.liveDeltaBigramFlatIndex.end()
-        );
-    } else {
-        std::sort(
-            deviceIndex.liveDeltaBigramFlatIndex.begin(),
-            deviceIndex.liveDeltaBigramFlatIndex.end()
-        );
-    }
-
-    auto last = std::unique(
-        deviceIndex.liveDeltaBigramFlatIndex.begin(),
-        deviceIndex.liveDeltaBigramFlatIndex.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
-        }
-    );
-
-    deviceIndex.liveDeltaBigramFlatIndex.erase(
-        last,
-        deviceIndex.liveDeltaBigramFlatIndex.end()
-    );
-}
-
-void IndexController::addRecordToExtensionIndexIfApplicable(
-    DeviceIndex& deviceIndex,
-    uint32_t recordIdx)
-{
-    if (deviceIndex.addRecordToExtensionIndex(recordIdx)) {
-        ++deviceIndex.extensionIndexLiveDeltaEntries;
-    }
-}
-
-bool IndexController::shouldRebuildExtensionIndexAfterLiveUpdates(const DeviceIndex& deviceIndex)
-{
-    if (deviceIndex.extensionIndexLiveDeltaEntries == 0) {
-        return false;
-    }
-
-    static constexpr std::size_t ExtensionDeltaRebuildMinEntries = 25'000;
-    static constexpr std::size_t ExtensionDeltaRebuildRatioDivisor = 5;
-
-    if (deviceIndex.extensionIndexLiveDeltaEntries < ExtensionDeltaRebuildMinEntries) {
-        return false;
-    }
-
-    const std::size_t indexedEntries = deviceIndex.extensionIndexEntryCount;
-
-    if (indexedEntries == 0) {
-        return true;
-    }
-
-    return deviceIndex.extensionIndexLiveDeltaEntries >=
-           indexedEntries / ExtensionDeltaRebuildRatioDivisor;
-}
-
-void IndexController::rebuildExtensionIndexAfterLiveUpdates(DeviceIndex& deviceIndex)
-{
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Rebuilding extension index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " extensions=" << deviceIndex.recordsByExtension.size()
-              << " indexedEntries=" << deviceIndex.extensionIndexEntryCount
-              << " liveDeltaEntries=" << deviceIndex.extensionIndexLiveDeltaEntries
-              << "\n";
-#endif
-
-    deviceIndex.buildExtensionIndex();
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Finished rebuilding extension index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " extensions=" << deviceIndex.recordsByExtension.size()
-              << " indexedEntries=" << deviceIndex.extensionIndexEntryCount
-              << "\n";
-#endif
-}
-
-void IndexController::sortLiveDirectoryFsIndexRecordRefs(DeviceIndex& deviceIndex)
-{
-    if (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
-        if (deviceIndex.liveDirectoryFsIndexRecordRefs32.size() < 2) {
-            return;
-        }
-
-        DeviceIndex::sortAndDeduplicateFsIndexRecordRefs(
-            deviceIndex.liveDirectoryFsIndexRecordRefs32
-        );
-        return;
-    }
-
-    if (deviceIndex.liveDirectoryFsIndexRecordRefs64.size() < 2) {
-        return;
-    }
-
-    DeviceIndex::sortAndDeduplicateFsIndexRecordRefs(
-        deviceIndex.liveDirectoryFsIndexRecordRefs64
-    );
-}
-
-void IndexController::sortLiveFsIndexRecordRefs(DeviceIndex& deviceIndex)
-{
-    if (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
-        if (deviceIndex.liveFsIndexRecordRefs32.size() < 2) {
-            return;
-        }
-
-        DeviceIndex::sortAndDeduplicateFsIndexRecordRefs(
-            deviceIndex.liveFsIndexRecordRefs32
-        );
-        return;
-    }
-
-    if (deviceIndex.liveFsIndexRecordRefs64.size() < 2) {
-        return;
-    }
-
-    DeviceIndex::sortAndDeduplicateFsIndexRecordRefs(
-        deviceIndex.liveFsIndexRecordRefs64
-    );
-}
-
-bool IndexController::shouldRebuildFsIndexAfterLiveUpdates(const DeviceIndex& deviceIndex)
-{
-    const std::size_t liveRefCount = deviceIndex.fsIndexLiveRefCount();
-
-    if (liveRefCount == 0) {
-        return false;
-    }
-
-    static constexpr std::size_t LiveFsIndexRebuildMinEntries = 25'000;
-    static constexpr std::size_t LiveFsIndexRebuildRatioDivisor = 10;
-
-    if (liveRefCount < LiveFsIndexRebuildMinEntries) {
-        return false;
-    }
-
-    const std::size_t fullRefCount = deviceIndex.fsIndexFullRefCount();
-
-    if (fullRefCount == 0) {
-        return true;
-    }
-
-    return liveRefCount >= fullRefCount / LiveFsIndexRebuildRatioDivisor;
-}
-
-void IndexController::rebuildFsIndexAfterLiveUpdates(DeviceIndex& deviceIndex)
-{
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Rebuilding fs-index refs after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " storage="
-              << (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32
-                  ? "uint32"
-                  : "uint64")
-              << " refs=" << deviceIndex.fsIndexFullRefCount()
-              << " liveRefs=" << deviceIndex.fsIndexLiveRefCount()
-              << "\n";
-#endif
-
-    deviceIndex.rebuildFsIndexMaps();
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Finished rebuilding fs-index refs after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " storage="
-              << (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32
-                  ? "uint32"
-                  : "uint64")
-              << " refs=" << deviceIndex.fsIndexFullRefCount()
-              << " liveRefs=" << deviceIndex.fsIndexLiveRefCount()
-              << "\n";
-#endif
-}
-
-bool IndexController::appendRecordFromLiveUpdateOperation(
-    DeviceIndex& deviceIndex,
-    const LiveUpdateOperation& operation)
-{
-    const auto appendStart = Clock::now();
-
-    const std::size_t oldFileRecordCapacity = deviceIndex.fileRecords.capacity();
-    const std::size_t oldStringPoolCapacity = deviceIndex.stringPool.capacity();
-    const std::size_t oldLowercaseStringPoolCapacity = deviceIndex.lowercaseStringPool.capacity();
-    const std::size_t oldLowercaseNameOffsetCapacity = deviceIndex.lowercaseNameOffsetByRecord.capacity();
-    const std::size_t oldDeletedBitsCapacity = deviceIndex.deletedRecordBits.capacity();
-    const std::size_t oldLiveDeltaCapacity = deviceIndex.liveDeltaFlatIndex.capacity();
-    const std::size_t oldLiveFsIndexCapacity =
-        deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32
-            ? deviceIndex.liveFsIndexRecordRefs32.capacity()
-            : deviceIndex.liveFsIndexRecordRefs64.capacity();
-
-    if (operation.inode == 0 || operation.name.isEmpty()) {
-        return false;
-    }
-
-    if (operation.parentInode == 0) {
-        return false;
-    }
-
-    const bool useNamespaces = deviceIndex.hasFileRecordNamespaces();
-
-    if (useNamespaces &&
-        (operation.fsNamespace == 0 || operation.parentFsNamespace == 0)) {
-        return false;
-    }
-
-    deviceIndex.ensureFsIndexRefStorageCanStore(
-        operation.inode,
-        operation.parentInode
-    );
-
-    const QByteArray nameUtf8 = operation.name.toUtf8();
-    if (nameUtf8.isEmpty()) {
-        return false;
-    }
-
-    const uint32_t recordIdx = static_cast<uint32_t>(deviceIndex.fileRecords.size());
-    const uint32_t nameOffset = static_cast<uint32_t>(deviceIndex.stringPool.size());
-    const uint32_t nameLen = static_cast<uint32_t>(nameUtf8.size());
-
-    FileRecord record{};
-    record.fsIndex = operation.inode;
-    record.parentFsIndex = operation.parentInode;
-    record.parentRecordIdx = 0xFFFFFFFF;
-    record.size = operation.size;
-    record.modificationTime = operation.modificationTime;
-    record.nameOffset = nameOffset;
-    record.nameLen = nameLen;
-    record.flags = fileRecordFlagsFromLiveUpdateOperation(operation);
-
-    const bool isRootSelfParent =
-        operation.inode == operation.parentInode &&
-        (!useNamespaces || operation.fsNamespace == operation.parentFsNamespace);
-
-    if (!isRootSelfParent) {
-        const std::optional<uint32_t> parentRecordIdx =
-            useNamespaces
-                ? deviceIndex.directoryRecordIdxForNamespacedFsIndex(
-                    operation.parentFsNamespace,
-                    operation.parentInode
-                )
-                : deviceIndex.directoryRecordIdxForFsIndex(operation.parentInode);
-
-        if (parentRecordIdx) {
-            record.parentRecordIdx = *parentRecordIdx;
-        }
-    }
-
-    deviceIndex.stringPool.insert(
-        deviceIndex.stringPool.end(),
-        nameUtf8.begin(),
-        nameUtf8.end()
-    );
-
-    const std::string_view nameView(
-        nameUtf8.constData(),
-        static_cast<std::size_t>(nameUtf8.size())
-    );
-
-    const uint32_t lowercaseNameOffset =
-        appendSparseLowercaseName(deviceIndex, nameView);
-
-    deviceIndex.fileRecords.push_back(record);
-
-    if (useNamespaces) {
-        deviceIndex.fileRecordNamespaces.push_back({
-            operation.fsNamespace,
-            operation.parentFsNamespace
-        });
-
-        deviceIndex.addIndexedFsNamespaceIfMissing(operation.fsNamespace);
-        deviceIndex.addIndexedFsNamespaceIfMissing(operation.parentFsNamespace);
-    }
-
-    deviceIndex.lowercaseNameOffsetByRecord.push_back(lowercaseNameOffset);
-    deviceIndex.resizeDeletedRecordBitsForRecordCount(deviceIndex.fileRecords.size());
-
-    deviceIndex.addLiveParentRecordRef(record.parentRecordIdx, recordIdx);
-
-    if (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
-        deviceIndex.liveFsIndexRecordRefs32.push_back({
-            static_cast<uint32_t>(record.fsIndex),
-            recordIdx
-        });
-
+    if (!parsedQuery.sizeFilters.empty()) {
+        // Kerything displays directories as "<DIR>" instead of a byte size,
+        // so size filters should apply to files only.
         if ((record.flags & FileRecord_IsDir) != 0) {
-            deviceIndex.liveDirectoryFsIndexRecordRefs32.push_back({
-                static_cast<uint32_t>(record.fsIndex),
-                recordIdx
-            });
+            return false;
         }
-    } else {
-        deviceIndex.liveFsIndexRecordRefs64.push_back({
-            record.fsIndex,
-            recordIdx
-        });
 
-        if ((record.flags & FileRecord_IsDir) != 0) {
-            deviceIndex.liveDirectoryFsIndexRecordRefs64.push_back({
-                record.fsIndex,
-                recordIdx
-            });
+        for (const auto &filter : parsedQuery.sizeFilters) {
+            if (filter.min && record.size < *filter.min) {
+                return false;
+            }
+
+            if (filter.max && record.size > *filter.max) {
+                return false;
+            }
         }
     }
 
-    if (useNamespaces) {
-        deviceIndex.namespacedFsIndexRecordRefs.push_back({
-            operation.fsNamespace,
-            operation.inode,
-            recordIdx
-        });
+    for (const auto &filter : parsedQuery.modifiedTimeFilters) {
+        if (filter.minInclusive && record.modificationTime < *filter.minInclusive) {
+            return false;
+        }
 
-        if ((record.flags & FileRecord_IsDir) != 0) {
-            deviceIndex.namespacedDirectoryFsIndexRecordRefs.push_back({
-                operation.fsNamespace,
-                operation.inode,
-                recordIdx
-            });
+        if (filter.maxExclusive && record.modificationTime >= *filter.maxExclusive) {
+            return false;
         }
     }
-
-    appendTrigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaFlatIndex);
-    appendBigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaBigramFlatIndex);
-    addRecordToExtensionIndexIfApplicable(deviceIndex, recordIdx);
-
-    const qint64 elapsedMs = elapsedMsSince(appendStart);
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    const std::size_t newLiveFsIndexCapacity =
-            deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32
-                ? deviceIndex.liveFsIndexRecordRefs32.capacity()
-                : deviceIndex.liveFsIndexRecordRefs64.capacity();
-
-    if (elapsedMs >= 25 ||
-    oldFileRecordCapacity != deviceIndex.fileRecords.capacity() ||
-    oldStringPoolCapacity != deviceIndex.stringPool.capacity() ||
-    oldLowercaseStringPoolCapacity != deviceIndex.lowercaseStringPool.capacity() ||
-    oldLowercaseNameOffsetCapacity != deviceIndex.lowercaseNameOffsetByRecord.capacity() ||
-    oldDeletedBitsCapacity != deviceIndex.deletedRecordBits.capacity() ||
-    oldLiveDeltaCapacity != deviceIndex.liveDeltaFlatIndex.capacity() ||
-    oldLiveFsIndexCapacity != newLiveFsIndexCapacity) {
-        std::cerr << "appendRecordFromLiveUpdateOperation"
-                  << " name=" << operation.name.toStdString()
-                  << " elapsed=" << elapsedMs << "ms"
-                  << " fileRecords capacity "
-                  << oldFileRecordCapacity
-                  << " -> "
-                  << deviceIndex.fileRecords.capacity()
-                  << " stringPool capacity "
-                  << oldStringPoolCapacity
-                  << " -> "
-                  << deviceIndex.stringPool.capacity()
-                  << " lowercaseStringPool capacity "
-                  << oldLowercaseStringPoolCapacity
-                  << " -> "
-                  << deviceIndex.lowercaseStringPool.capacity()
-                  << " lowercaseNameOffsetByRecord capacity "
-                  << oldLowercaseNameOffsetCapacity
-                  << " -> "
-                  << deviceIndex.lowercaseNameOffsetByRecord.capacity()
-                  << " deletedRecordBits capacity "
-                  << oldDeletedBitsCapacity
-                  << " -> "
-                  << deviceIndex.deletedRecordBits.capacity()
-                  << " liveDelta capacity "
-                  << oldLiveDeltaCapacity
-                  << " -> "
-                  << deviceIndex.liveDeltaFlatIndex.capacity()
-                  << " liveFsIndex capacity "
-                  << oldLiveFsIndexCapacity
-                  << " -> "
-                  << newLiveFsIndexCapacity
-                  << "\n";
-    }
-#endif
 
     return true;
 }
 
-std::optional<uint32_t> IndexController::findLiveEntryRecord(
-    const DeviceIndex& deviceIndex,
-    quint64 parentInode,
-    const QByteArray& nameUtf8,
-    quint64 inode)
-{
-    if (parentInode == 0 || nameUtf8.isEmpty()) {
-        return std::nullopt;
-    }
-
-    const std::string_view name(
-        nameUtf8.constData(),
-        static_cast<std::size_t>(nameUtf8.size())
-    );
-
-    if (inode == 0) {
-        if (const std::optional<uint32_t> recordIdx =
-                deviceIndex.childRecordIdxForParentFsIndexAndName(
-                    0,
-                    parentInode,
-                    name
-                )) {
-            return recordIdx;
-        }
-
-        return findLiveEntryRecordByParentFsIndexAndNameFallback(
-            deviceIndex,
-            0,
-            parentInode,
-            name
-        );
-    }
-
-    auto matches = [&](uint32_t recordIdx) -> bool {
-        if (recordIdx >= deviceIndex.fileRecords.size()) {
-            return false;
-        }
-
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            return false;
-        }
-
-        const FileRecord& record = deviceIndex.fileRecords[recordIdx];
-
-        if (record.parentFsIndex != parentInode) {
-            return false;
-        }
-
-        if (inode != 0 && record.fsIndex != inode) {
-            return false;
-        }
-
-        return deviceIndex.recordName(recordIdx) == name;
-    };
-
-    if (inode != 0) {
-        const std::vector<uint32_t>* recordIndices =
-            deviceIndex.recordIndicesForFsIndex(inode);
-
-        if (!recordIndices) {
-            return std::nullopt;
-        }
-
-        for (const uint32_t recordIdx : *recordIndices) {
-            if (matches(recordIdx)) {
-                return recordIdx;
-            }
-        }
-
-        return std::nullopt;
-    }
-
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (matches(recordIdx)) {
-            return recordIdx;
-        }
-    }
-
-    return std::nullopt;
-}
-
-std::optional<uint32_t> IndexController::findLiveEntryRecordByParentFsIndexAndNameFallback(
-    const DeviceIndex& deviceIndex,
-    quint64 parentFsNamespace,
-    quint64 parentInode,
-    std::string_view name,
-    quint64 fsNamespace,
-    quint64 fsIndex
-) {
-    if (parentInode == 0 || name.empty()) {
-        return std::nullopt;
-    }
-
-    const bool useNamespaces = deviceIndex.hasFileRecordNamespaces();
-
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
-        }
-
-        const FileRecord& record = deviceIndex.fileRecords[recordIdx];
-
-        if (record.parentFsIndex != parentInode) {
-            continue;
-        }
-
-        if (fsIndex != 0 && record.fsIndex != fsIndex) {
-            continue;
-        }
-
-        if (useNamespaces) {
-            const FileRecordNamespace namespaceEntry =
-                deviceIndex.namespaceForRecord(recordIdx);
-
-            if (parentFsNamespace != 0 &&
-                namespaceEntry.parentFsNamespace != parentFsNamespace) {
-                continue;
-            }
-
-            if (fsNamespace != 0 &&
-                namespaceEntry.fsNamespace != fsNamespace) {
-                continue;
-            }
-        }
-
-        if (deviceIndex.recordName(recordIdx) == name) {
-            return recordIdx;
-        }
-    }
-
-    return std::nullopt;
-}
-
-void IndexController::logChildLookupMissDiagnostic(
-    const DeviceIndex& deviceIndex,
-    quint64 parentFsNamespace,
-    quint64 parentInode,
-    std::string_view name,
-    uint32_t fallbackRecordIdx
-) {
-#ifndef KERYTHING_ENABLE_LOGGING
-    Q_UNUSED(deviceIndex);
-    Q_UNUSED(parentFsNamespace);
-    Q_UNUSED(parentInode);
-    Q_UNUSED(name);
-    Q_UNUSED(fallbackRecordIdx);
-#else
-    const bool useNamespaces = deviceIndex.hasFileRecordNamespaces();
-
-    const std::optional<uint32_t> resolvedParent =
-        useNamespaces
-            ? deviceIndex.directoryRecordIdxForNamespacedFsIndex(
-                parentFsNamespace,
-                parentInode
-            )
-            : deviceIndex.directoryRecordIdxForFsIndex(parentInode);
-
-    std::cerr << "child lookup miss diagnostic"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " parentFsNamespace=" << parentFsNamespace
-              << " parentInode=" << parentInode
-              << " name=" << std::string(name)
-              << " fallbackRecordIdx=" << fallbackRecordIdx
-              << " childRecordIndexBuilt="
-              << (deviceIndex.childRecordIndexBuilt ? "true" : "false")
-              << " childRecordOffsets=" << deviceIndex.childRecordOffsets.size()
-              << " childRecordRefs=" << deviceIndex.childRecordRefs.size()
-              << " liveParentRecordRefs=" << deviceIndex.liveParentRecordRefs.size()
-              << " resolvedParent="
-              << (resolvedParent ? std::to_string(*resolvedParent) : std::string("none"))
-              << "\n";
-
-    if (fallbackRecordIdx >= deviceIndex.fileRecords.size()) {
-        std::cerr << "child lookup miss diagnostic fallback record out of range\n";
-        return;
-    }
-
-    const FileRecord& fallbackRecord = deviceIndex.fileRecords[fallbackRecordIdx];
-
-    std::cerr << "child lookup miss diagnostic fallback record"
-              << " recordIdx=" << fallbackRecordIdx
-              << " fsIndex=" << fallbackRecord.fsIndex
-              << " parentFsIndex=" << fallbackRecord.parentFsIndex
-              << " parentRecordIdx=" << fallbackRecord.parentRecordIdx
-              << " flags=" << static_cast<unsigned>(fallbackRecord.flags)
-              << " deleted="
-              << (deviceIndex.isDeletedRecord(fallbackRecordIdx) ? "true" : "false")
-              << "\n";
-
-    if (useNamespaces) {
-        const FileRecordNamespace namespaceEntry =
-            deviceIndex.namespaceForRecord(fallbackRecordIdx);
-
-        std::cerr << "child lookup miss diagnostic fallback namespace"
-                  << " fsNamespace=" << namespaceEntry.fsNamespace
-                  << " parentFsNamespace=" << namespaceEntry.parentFsNamespace
-                  << "\n";
-    }
-
-    if (fallbackRecord.parentRecordIdx < deviceIndex.fileRecords.size()) {
-        const FileRecord& actualParent =
-            deviceIndex.fileRecords[fallbackRecord.parentRecordIdx];
-
-        std::cerr << "child lookup miss diagnostic fallback actual parent"
-                  << " parentRecordIdx=" << fallbackRecord.parentRecordIdx
-                  << " parentFsIndex=" << actualParent.fsIndex
-                  << " name=" << std::string(deviceIndex.recordName(fallbackRecord.parentRecordIdx))
-                  << " deleted="
-                  << (deviceIndex.isDeletedRecord(fallbackRecord.parentRecordIdx) ? "true" : "false")
-                  << "\n";
-    }
-
-    if (resolvedParent) {
-        const FileRecord& resolvedParentRecord =
-            deviceIndex.fileRecords[*resolvedParent];
-
-        std::cerr << "child lookup miss diagnostic resolved parent record"
-                  << " recordIdx=" << *resolvedParent
-                  << " fsIndex=" << resolvedParentRecord.fsIndex
-                  << " parentFsIndex=" << resolvedParentRecord.parentFsIndex
-                  << " name=" << std::string(deviceIndex.recordName(*resolvedParent))
-                  << " deleted="
-                  << (deviceIndex.isDeletedRecord(*resolvedParent) ? "true" : "false")
-                  << "\n";
-
-        qsizetype childCount = 0;
-        bool foundFallbackInChildren = false;
-
-        deviceIndex.forEachChildRecordIdx(
-            *resolvedParent,
-            [&](uint32_t childRecordIdx) {
-                ++childCount;
-
-                if (childRecordIdx == fallbackRecordIdx) {
-                    foundFallbackInChildren = true;
-                }
-            }
-        );
-
-        std::cerr << "child lookup miss diagnostic resolved parent children"
-                  << " childCount=" << childCount
-                  << " foundFallbackInChildren="
-                  << (foundFallbackInChildren ? "true" : "false")
-                  << "\n";
-    }
-
-    qsizetype sameParentFsIndexSameNameRecords = 0;
-
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
-        }
-
-        const FileRecord& record = deviceIndex.fileRecords[recordIdx];
-
-        if (record.parentFsIndex != parentInode) {
-            continue;
-        }
-
-        if (deviceIndex.recordName(recordIdx) != name) {
-            continue;
-        }
-
-        ++sameParentFsIndexSameNameRecords;
-
-        std::cerr << "child lookup miss diagnostic path-match record"
-                  << " recordIdx=" << recordIdx
-                  << " fsIndex=" << record.fsIndex
-                  << " parentFsIndex=" << record.parentFsIndex
-                  << " parentRecordIdx=" << record.parentRecordIdx
-                  << " deleted="
-                  << (deviceIndex.isDeletedRecord(recordIdx) ? "true" : "false")
-                  << "\n";
-    }
-
-    std::cerr << "child lookup miss diagnostic path-match count="
-              << sameParentFsIndexSameNameRecords
-              << "\n";
-#endif
-}
-
-bool IndexController::updateRecordIdentityFromLiveUpdateOperation(
-    DeviceIndex& deviceIndex,
-    uint32_t recordIdx,
-    const LiveUpdateOperation& operation)
-{
-    if (recordIdx >= deviceIndex.fileRecords.size()) {
-        return false;
-    }
-
-    if (operation.inode == 0 || operation.parentInode == 0 || operation.name.isEmpty()) {
-        return false;
-    }
-
-    FileRecord& record = deviceIndex.fileRecords[recordIdx];
-
-    if (record.fsIndex != operation.inode) {
-        return false;
-    }
-
-    const bool useNamespaces = deviceIndex.hasFileRecordNamespaces();
-
-    if (useNamespaces) {
-        if (recordIdx >= deviceIndex.fileRecordNamespaces.size()) {
-            return false;
-        }
-
-        const FileRecordNamespace existingNamespace =
-            deviceIndex.fileRecordNamespaces[recordIdx];
-
-        if (existingNamespace.fsNamespace != operation.fsNamespace) {
-            return false;
-        }
-    }
-
-    deviceIndex.ensureFsIndexRefStorageCanStore(
-        operation.inode,
-        operation.parentInode
-    );
-
-    uint32_t parentRecordIdx = 0xFFFFFFFF;
-
-    if (operation.parentInode != operation.inode ||
-        (useNamespaces && operation.parentFsNamespace != operation.fsNamespace)) {
-        std::optional<uint32_t> parentRecord;
-
-        if (useNamespaces) {
-            parentRecord = deviceIndex.directoryRecordIdxForNamespacedFsIndex(
-                operation.parentFsNamespace,
-                operation.parentInode
-            );
-        } else {
-            parentRecord = deviceIndex.directoryRecordIdxForFsIndex(operation.parentInode);
-        }
-
-        if (!parentRecord) {
-            return false;
-        }
-
-        parentRecordIdx = *parentRecord;
-    }
-
-    const QByteArray nameUtf8 = operation.name.toUtf8();
-    if (nameUtf8.isEmpty()) {
-        return false;
-    }
-
-    const uint32_t nameOffset = static_cast<uint32_t>(deviceIndex.stringPool.size());
-    const uint32_t nameLen = static_cast<uint32_t>(nameUtf8.size());
-
-    deviceIndex.stringPool.insert(
-        deviceIndex.stringPool.end(),
-        nameUtf8.begin(),
-        nameUtf8.end()
-    );
-
-    const std::string_view nameView(
-        nameUtf8.constData(),
-        static_cast<std::size_t>(nameUtf8.size())
-    );
-
-    const uint32_t lowercaseNameOffset =
-        appendSparseLowercaseName(deviceIndex, nameView);
-
-    if (recordIdx >= deviceIndex.lowercaseNameOffsetByRecord.size()) {
-        deviceIndex.lowercaseNameOffsetByRecord.resize(
-            deviceIndex.fileRecords.size(),
-            DeviceIndex::NoLowercaseNameOverride
-        );
-    }
-
-    deviceIndex.lowercaseNameOffsetByRecord[recordIdx] =
-        lowercaseNameOffset;
-
-    record.parentFsIndex = operation.parentInode;
-    record.parentRecordIdx = parentRecordIdx;
-    record.nameOffset = nameOffset;
-    record.nameLen = nameLen;
-
-    if (useNamespaces) {
-        deviceIndex.fileRecordNamespaces[recordIdx] = {
-            operation.fsNamespace,
-            operation.parentFsNamespace
-        };
-    }
-
-    updateFileRecordMetadataFromLiveUpdateOperation(record, operation);
-    deviceIndex.addLiveParentRecordRef(record.parentRecordIdx, recordIdx);
-    appendTrigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaFlatIndex);
-    appendBigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaBigramFlatIndex);
-    addRecordToExtensionIndexIfApplicable(deviceIndex, recordIdx);
-
-    return true;
-}
-
-IndexController::UpsertApplyResult IndexController::applyUpsertOperation(
-    DeviceIndex& deviceIndex,
-    const LiveUpdateOperation& operation)
-{
-    const auto upsertStart = Clock::now();
-
-    auto logSlowUpsert = [&](const char* outcome) {
-        const qint64 elapsedMs = elapsedMsSince(upsertStart);
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        if (elapsedMs >= 25) {
-            std::cerr << "applyUpsertOperation"
-                      << " outcome=" << outcome
-                      << " kind=" << liveUpdateOperationKindToString(operation.kind).toStdString()
-                      << " name=" << operation.name.toStdString()
-                      << " inode=" << operation.inode
-                      << " parentInode=" << operation.parentInode
-                      << " elapsed=" << elapsedMs
-                      << "ms\n";
-        }
-#endif
-    };
-
-    if (operation.kind != LiveUpdateOperationKind::Upsert) {
-        logSlowUpsert("not-upsert");
-        return UpsertApplyResult::NotUpsert;
-    }
-
-    if (operation.inode == 0 || operation.parentInode == 0 || operation.name.isEmpty()) {
-        logSlowUpsert("invalid");
-        return UpsertApplyResult::Invalid;
-    }
-
-    const QByteArray nameUtf8 = operation.name.toUtf8();
-    if (nameUtf8.isEmpty()) {
-        logSlowUpsert("invalid-empty-name");
-        return UpsertApplyResult::Invalid;
-    }
-
-    const bool useNamespaces = deviceIndex.hasFileRecordNamespaces();
-
-    /*
-     * First match by directory entry identity.
-     *
-     * For ordinary filesystems this is:
-     *
-     *   (parent inode, name)
-     *
-     * For namespace-aware filesystems such as Btrfs this is:
-     *
-     *   (parent root/subvolume id, parent inode, name)
-     *
-     * A browser/download manager can replace an existing path by creating a
-     * temp file and renaming it over the final path. In that case the visible
-     * directory entry is the same, but the object inode can change. Keeping
-     * both records live would create duplicate search results with the same
-     * path/name.
-     */
-    std::optional<uint32_t> existingSamePath;
-
-    if (useNamespaces) {
-        existingSamePath =
-            deviceIndex.findLiveEntryRecordByNamespacedParentAndName(
-                operation.parentFsNamespace,
-                operation.parentInode,
-                std::string_view(
-                    nameUtf8.constData(),
-                    static_cast<std::size_t>(nameUtf8.size())
-                )
-            );
-    } else {
-        existingSamePath =
-            findLiveEntryRecord(deviceIndex, operation.parentInode, nameUtf8, 0);
-    }
-
-    if (existingSamePath) {
-        FileRecord& existingRecord = deviceIndex.fileRecords[*existingSamePath];
-
-        if (existingRecord.fsIndex == operation.inode) {
-            if (useNamespaces) {
-                const FileRecordNamespace existingNamespace =
-                    deviceIndex.namespaceForRecord(*existingSamePath);
-
-                if (existingNamespace.fsNamespace != operation.fsNamespace) {
-                    logSlowUpsert("same-path-namespace-mismatch");
-                    return UpsertApplyResult::NeedsRescan;
-                }
-            }
-
-            updateFileRecordMetadataFromLiveUpdateOperation(existingRecord, operation);
-            logSlowUpsert("updated-existing");
-            return UpsertApplyResult::Applied;
-        }
-
-        bool deletedDirectory = false;
-        const qsizetype deletedCount =
-            deviceIndex.markDeletedRecordTree(*existingSamePath, &deletedDirectory);
-
-        if (deletedCount > 0) {
-            deviceIndex.extensionIndexLiveDeltaEntries +=
-                static_cast<std::size_t>(deletedCount);
-            deviceIndex.childRecordIndexLiveDeltaEntries +=
-                static_cast<std::size_t>(deletedCount);
-        }
-
-        if (!appendRecordFromLiveUpdateOperation(deviceIndex, operation)) {
-            logSlowUpsert("replace-append-invalid");
-            return UpsertApplyResult::Invalid;
-        }
-
-        logSlowUpsert("replaced-existing-path");
-
-        return deletedDirectory
-            ? UpsertApplyResult::AppliedNeedsFsIndexRebuild
-            : UpsertApplyResult::Applied;
-    }
-
-    /*
-     * If the filesystem object already exists but this exact directory-entry
-     * identity does not, this is usually a new directory entry for the same
-     * object, for example a hard link.
-     *
-     * For ordinary filesystems, object identity is the inode/MFT id.
-     * For namespace-aware filesystems such as Btrfs, object identity is:
-     *
-     *   (root/subvolume id, inode)
-     *
-     * Paired renames/moves are handled earlier by DeleteEntry matching a
-     * pending Upsert with the same object identity and updating that existing
-     * record's directory-entry identity. Reaching this point means this Upsert
-     * was not consumed by a matching delete, so appending another FileRecord is
-     * the safest representation for hard links and avoids false stale-index
-     * warnings.
-     */
-
-    /*
-     * New non-root entries need their parent directory to exist in the index
-     * before we append them, otherwise parentRecordIdx cannot be resolved.
-     *
-     * For Btrfs and other namespace-aware filesystems, parent lookup uses:
-     *
-     *   (parent root/subvolume id, parent inode)
-     *
-     * rather than parent inode alone.
-     */
-    const bool isRootSelfParent =
-        operation.parentInode == operation.inode &&
-        (!useNamespaces || operation.parentFsNamespace == operation.fsNamespace);
-
-    if (!isRootSelfParent) {
-        const std::optional<uint32_t> parentRecord =
-            useNamespaces
-                ? deviceIndex.directoryRecordIdxForNamespacedFsIndex(
-                    operation.parentFsNamespace,
-                    operation.parentInode
-                )
-                : deviceIndex.directoryRecordIdxForFsIndex(operation.parentInode);
-
-        if (!parentRecord) {
-            logSlowUpsert("missing-parent");
-            return UpsertApplyResult::MissingParent;
-        }
-    }
-
-    if (!appendRecordFromLiveUpdateOperation(deviceIndex, operation)) {
-        logSlowUpsert("append-invalid");
-        return UpsertApplyResult::Invalid;
-    }
-
-    logSlowUpsert("appended");
-
-    return useNamespaces
-        ? UpsertApplyResult::AppliedNeedsFsIndexRebuild
-        : UpsertApplyResult::Applied;
-}
-
-IndexController::ParsedSearchQuery IndexController::parseSearchQuery(
-    std::string_view query,
-    SearchQueryParseMode mode
-)
-{
+} // namespace
+IndexController::ParsedSearchQuery IndexController::parseSearchQuery(std::string_view query,
+                                                                     SearchQueryParseMode mode) {
     ParsedSearchQuery parsed;
 
     std::string lowercaseQuery(query);
-    std::transform(
-        lowercaseQuery.begin(),
-        lowercaseQuery.end(),
-        lowercaseQuery.begin(),
-        [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        }
-    );
+    std::transform(lowercaseQuery.begin(), lowercaseQuery.end(), lowercaseQuery.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
     auto consumeExtensionList = [&parsed](std::string_view extensionList) {
         const std::size_t estimatedTokenCount =
-            1 + static_cast<std::size_t>(
-                std::count_if(
-                    extensionList.begin(),
-                    extensionList.end(),
-                    [](char c) {
-                        return c == ';' || c == ',';
-                    }
-                )
-            );
+            1 + static_cast<std::size_t>(std::count_if(extensionList.begin(), extensionList.end(),
+                                                       [](char c) { return c == ';' || c == ','; }));
 
         parsed.extensions.reserve(parsed.extensions.size() + estimatedTokenCount);
 
@@ -7744,8 +2074,8 @@ IndexController::ParsedSearchQuery IndexController::parseSearchQuery(
         while (start <= extensionList.size()) {
             const std::size_t end = extensionList.find_first_of(";,", start);
             const std::string_view token = end == std::string_view::npos
-                ? extensionList.substr(start)
-                : extensionList.substr(start, end - start);
+                                               ? extensionList.substr(start)
+                                               : extensionList.substr(start, end - start);
 
             std::string normalized = normalizeExtensionToken(token);
             if (!normalized.empty()) {
@@ -7797,15 +2127,11 @@ IndexController::ParsedSearchQuery IndexController::parseSearchQuery(
             } else {
                 parsed.invalidStructuredFilter = true;
             }
-        } else if (lowercaseToken == "file:" ||
-                   lowercaseToken == "files:" ||
-                   lowercaseToken == "type:file" ||
+        } else if (lowercaseToken == "file:" || lowercaseToken == "files:" || lowercaseToken == "type:file" ||
                    lowercaseToken == "type:files") {
             parsed.filesOnly = true;
-        } else if (lowercaseToken == "folder:" ||
-                   lowercaseToken == "folders:" ||
-                   lowercaseToken == "type:folder" ||
-                   lowercaseToken == "type:folders") {
+        } else if (lowercaseToken == "folder:" || lowercaseToken == "folders:" ||
+                   lowercaseToken == "type:folder" || lowercaseToken == "type:folders") {
             parsed.foldersOnly = true;
         } else {
             parsed.keywords.emplace_back(token);
@@ -7815,8 +2141,7 @@ IndexController::ParsedSearchQuery IndexController::parseSearchQuery(
     if (mode == SearchQueryParseMode::Regex) {
         std::size_t start = 0;
         while (start < query.size()) {
-            while (start < query.size() &&
-                   std::isspace(static_cast<unsigned char>(query[start]))) {
+            while (start < query.size() && std::isspace(static_cast<unsigned char>(query[start]))) {
                 ++start;
             }
 
@@ -7825,15 +2150,12 @@ IndexController::ParsedSearchQuery IndexController::parseSearchQuery(
             }
 
             std::size_t end = start;
-            while (end < query.size() &&
-                   !std::isspace(static_cast<unsigned char>(query[end]))) {
+            while (end < query.size() && !std::isspace(static_cast<unsigned char>(query[end]))) {
                 ++end;
             }
 
-            consumeToken(
-                std::string_view(query.data() + start, end - start),
-                std::string_view(lowercaseQuery.data() + start, end - start)
-            );
+            consumeToken(std::string_view(query.data() + start, end - start),
+                         std::string_view(lowercaseQuery.data() + start, end - start));
 
             start = end;
         }
@@ -7852,9 +2174,7 @@ IndexController::ParsedSearchQuery IndexController::parseSearchQuery(
 
     auto appendByte = [&](char c) {
         token.push_back(c);
-        lowercaseToken.push_back(
-            static_cast<char>(std::tolower(static_cast<unsigned char>(c)))
-        );
+        lowercaseToken.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     };
 
     std::size_t pos = 0;
@@ -7865,8 +2185,7 @@ IndexController::ParsedSearchQuery IndexController::parseSearchQuery(
         if (std::isspace(static_cast<unsigned char>(c))) {
             flushToken();
 
-            while (pos < query.size() &&
-                   std::isspace(static_cast<unsigned char>(query[pos]))) {
+            while (pos < query.size() && std::isspace(static_cast<unsigned char>(query[pos]))) {
                 ++pos;
             }
 
@@ -7928,1494 +2247,1427 @@ IndexController::ParsedSearchQuery IndexController::parseSearchQuery(
     return parsed;
 }
 
-std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch(
-    const std::string& query,
-    SearchOptions options,
-    SearchDiagnostics* diagnostics
-) {
-    const auto searchStart = Clock::now();
-
-    if (diagnostics) {
-        *diagnostics = {};
-    }
-
-    qint64 parseAndSetupMs = 0;
-    qint64 emptyQueryReserveMs = 0;
-    qint64 candidateSourceMs = 0;
-    qint64 refinementMs = 0;
-    qint64 emptyQueryCollectMs = 0;
-
-    std::size_t debugKeywordCount = 0;
-    std::size_t debugResultCount = 0;
-    std::size_t debugCandidateCountBeforeRefine = 0;
-    std::size_t debugRefinementChecks = 0;
-    std::size_t debugDevicesSearched = 0;
-
-    std::shared_lock lock(indexMutex_);
-
-    /*
-     * Search pipeline:
-     *
-     * 1. Parse the query into keyword and non-keyword filters.
-     * 2. Build ranked candidate sources from available indexes:
-     *      - bigrams for 2-byte keywords,
-     *      - trigrams for longer keywords,
-     *      - extension buckets when they are estimated to be worthwhile.
-     * 3. Intersect candidate sources from smallest estimated source upward.
-     * 4. Refine remaining candidates with the full query semantics.
-     *
-     * The indexed candidate phase is only a prefilter. Correctness comes from
-     * refinement, which checks keywords, match-case, whole-word, file/folder
-     * filters, extension filters, deleted records, and mount visibility.
-     */
-
-    std::vector<RecordHandle> results;
-
-    auto appendResult = [&results](const DeviceIndex& index, uint32_t recordIdx) {
-        if (index.indexId > RecordHandle::MaxIndexId) {
-            return;
-        }
-
-        if (index.isDeletedRecord(recordIdx)) {
-            return;
-        }
-
-        const auto indexId = static_cast<uint16_t>(index.indexId);
-        const auto generation = static_cast<uint8_t>(index.generation);
-
-        if (index.mountPoints.isEmpty()) {
-            results.push_back({
-                recordIdx,
-                indexId,
-                generation,
-                RecordHandle::NoMountPoint
-            });
-            return;
-        }
-
-        if (!index.usesNamespaceAwareMountExpansion()) {
-            const int mountPointCount = std::min<int>(
-                index.mountPoints.size(),
-                RecordHandle::MaxMountPointIdx + 1
-            );
-
-            for (int mountPointIdx = 0; mountPointIdx < mountPointCount; ++mountPointIdx) {
-                results.push_back({
-                    recordIdx,
-                    indexId,
-                    generation,
-                    static_cast<uint8_t>(mountPointIdx)
-                });
-            }
-
-            return;
-        }
-
-        index.forEachVisibleMountPointForRecord(
-            recordIdx,
-            [&](int mountPointIdx) {
-                results.push_back({
-                    recordIdx,
-                    indexId,
-                    generation,
-                    static_cast<uint8_t>(mountPointIdx)
-                });
-            }
-        );
-    };
-
-    auto appendAllVisibleResultsNoFilter = [&results](const DeviceIndex& index) {
-        if (index.indexId > RecordHandle::MaxIndexId) {
-            return;
-        }
-
-        const auto indexId = static_cast<uint16_t>(index.indexId);
-        const auto generation = static_cast<uint8_t>(index.generation);
-        const uint32_t recordCount = static_cast<uint32_t>(index.fileRecords.size());
-
-        if (index.mountPoints.isEmpty()) {
-            for (uint32_t recordIdx = 0; recordIdx < recordCount; ++recordIdx) {
-                if (index.isDeletedRecord(recordIdx)) {
-                    continue;
-                }
-
-                results.push_back({
-                    recordIdx,
-                    indexId,
-                    generation,
-                    RecordHandle::NoMountPoint
-                });
-            }
-
-            return;
-        }
-
-        if (!index.usesNamespaceAwareMountExpansion()) {
-            const int mountPointCount = std::min<int>(
-                index.mountPoints.size(),
-                RecordHandle::MaxMountPointIdx + 1
-            );
-
-            for (uint32_t recordIdx = 0; recordIdx < recordCount; ++recordIdx) {
-                if (index.isDeletedRecord(recordIdx)) {
-                    continue;
-                }
-
-                for (int mountPointIdx = 0; mountPointIdx < mountPointCount; ++mountPointIdx) {
-                    results.push_back({
-                        recordIdx,
-                        indexId,
-                        generation,
-                        static_cast<uint8_t>(mountPointIdx)
-                    });
-                }
-            }
-
-            return;
-        }
-
-        for (uint32_t recordIdx = 0; recordIdx < recordCount; ++recordIdx) {
-            if (index.isDeletedRecord(recordIdx)) {
-                continue;
-            }
-
-            index.forEachVisibleMountPointForRecord(
-                recordIdx,
-                [&](int mountPointIdx) {
-                    results.push_back({
-                        recordIdx,
-                        indexId,
-                        generation,
-                        static_cast<uint8_t>(mountPointIdx)
-                    });
-                }
-            );
-        }
-    };
-
-    if (indexByIndexId_.empty()) {
-        return results;
-    }
-
-    const auto parseAndSetupStart = Clock::now();
-
-    const ParsedSearchQuery parsedQuery =
-        parseSearchQuery(query, SearchQueryParseMode::Normal);
-    const std::vector<std::string>& keywords = parsedQuery.keywords;
-    const std::vector<std::string>& phrases = parsedQuery.phrases;
-    const ExtensionSet& extensionFilter = parsedQuery.extensions;
-    const bool hasExtensionFilter = !extensionFilter.empty();
-    const bool foldersOnly = parsedQuery.foldersOnly;
-    const bool filesOnly = parsedQuery.filesOnly;
-
-    debugKeywordCount = keywords.size() + phrases.size();
-
-    if (parsedQuery.invalidStructuredFilter) {
-        return results;
-    }
-
-    // No indexed item can be both a file and a folder.
-    if (filesOnly && foldersOnly) {
-        return results;
-    }
-
-    // Extension filters are file-only, so this combination can never match.
-    if (foldersOnly && hasExtensionFilter) {
-        return results;
-    }
-
-    if (diagnostics && hasExtensionFilter) {
-        diagnostics->hasExtensionFilter = true;
-    }
-
-    std::vector<QueryKeyword> queryKeywords;
-    queryKeywords.reserve(keywords.size());
-
-    for (const std::string& keyword : keywords) {
-        QueryKeyword queryKeyword;
-        queryKeyword.text = keyword;
-        queryKeyword.lowercaseText = keyword;
-
-        std::transform(
-            queryKeyword.lowercaseText.begin(),
-            queryKeyword.lowercaseText.end(),
-            queryKeyword.lowercaseText.begin(),
-            [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            }
-        );
-
-        queryKeywords.push_back(std::move(queryKeyword));
-    }
-
-    std::vector<QueryPhrase> queryPhrases;
-    queryPhrases.reserve(phrases.size());
-
-    for (const std::string& phrase : phrases) {
-        QueryPhrase queryPhrase;
-        queryPhrase.text = phrase;
-        queryPhrase.lowercaseText = phrase;
-
-        std::transform(
-            queryPhrase.lowercaseText.begin(),
-            queryPhrase.lowercaseText.end(),
-            queryPhrase.lowercaseText.begin(),
-            [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            }
-        );
-
-        queryPhrases.push_back(std::move(queryPhrase));
-    }
-
-    parseAndSetupMs = elapsedMsSince(parseAndSetupStart);
-
-    // IF EMPTY: Return everything matching non-trigram filters.
-    if (keywords.empty() && phrases.empty()) {
-        const auto emptyQueryReserveStart = Clock::now();
-
-        std::size_t totalSize = 0;
-
-        for (const auto& [indexId, indexPtr] : indexByIndexId_) {
-            Q_UNUSED(indexId);
-
-            if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
-                continue;
-            }
-
-            if (hasExtensionFilter) {
-                const std::vector<uint32_t> extensionCandidates =
-                    collectExtensionCandidates(*indexPtr, extensionFilter);
-
-                if (indexPtr->mountPoints.isEmpty()) {
-                    totalSize += extensionCandidates.size();
-                } else if (!indexPtr->usesNamespaceAwareMountExpansion()) {
-                    const std::size_t mountPointCount = static_cast<std::size_t>(
-                        std::min<int>(
-                            indexPtr->mountPoints.size(),
-                            std::numeric_limits<uint8_t>::max()
-                        )
-                    );
-
-                    totalSize += extensionCandidates.size() * mountPointCount;
-                } else {
-                    for (const uint32_t recordIdx : extensionCandidates) {
-                        totalSize += indexPtr->mountedResultMultiplicity(recordIdx);
-                    }
-                }
-            } else {
-                if (indexPtr->mountPoints.isEmpty()) {
-                    totalSize += indexPtr->fileRecords.size();
-                } else if (!indexPtr->usesNamespaceAwareMountExpansion()) {
-                    const std::size_t mountPointCount = static_cast<std::size_t>(
-                        std::min<int>(
-                            indexPtr->mountPoints.size(),
-                            std::numeric_limits<uint8_t>::max()
-                        )
-                    );
-
-                    totalSize += indexPtr->fileRecords.size() * mountPointCount;
-                } else {
-                    for (uint32_t recordIdx = 0;
-                         recordIdx < static_cast<uint32_t>(indexPtr->fileRecords.size());
-                         ++recordIdx) {
-                        totalSize += indexPtr->mountedResultMultiplicity(recordIdx);
-                    }
-                }
-            }
-        }
-
-        results.reserve(totalSize);
-
-        emptyQueryReserveMs = elapsedMsSince(emptyQueryReserveStart);
-
-        const auto emptyQueryCollectStart = Clock::now();
-
-        for (const auto& [indexId, indexPtr] : indexByIndexId_) {
-            Q_UNUSED(indexId);
-
-            if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
-                continue;
-            }
-
-            ++debugDevicesSearched;
-
-            if (diagnostics) {
-                ++diagnostics->devicesSearched;
-            }
-
-            if (!hasExtensionFilter && !foldersOnly && !filesOnly &&
-                parsedQuery.sizeFilters.empty() &&
-                parsedQuery.modifiedTimeFilters.empty()) {
-                appendAllVisibleResultsNoFilter(*indexPtr);
-                continue;
-            }
-
-            collectRecordsMatchingNonKeywordFilters(
-                *indexPtr,
-                extensionFilter,
-                parsedQuery,
-                foldersOnly,
-                filesOnly,
-                appendResult
-            );
-        }
-
-        emptyQueryCollectMs = elapsedMsSince(emptyQueryCollectStart);
-        debugResultCount = results.size();
-
-        if (diagnostics) {
-            diagnostics->resultCount = results.size();
-            diagnostics->refinementChecks = debugRefinementChecks;
-        }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        const qint64 totalMs = elapsedMsSince(searchStart);
-        if (totalMs >= 1) {
-            std::cerr << "performTrigramSearch timing"
-                      << " query=\"" << query << "\""
-                      << " keywords=" << debugKeywordCount
-                      << " devices=" << debugDevicesSearched
-                      << " results=" << debugResultCount
-                      << " total=" << totalMs << "ms"
-                      << " parseAndSetup=" << parseAndSetupMs << "ms"
-                      << " emptyReserve=" << emptyQueryReserveMs << "ms"
-                      << " emptyCollect=" << emptyQueryCollectMs << "ms"
-                      << "\n";
-        }
-#endif
-
-        return results;
-    }
-
-    for (const auto& [indexId, indexPtr] : indexByIndexId_) {
-        if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
-            continue;
-        }
-
-        ++debugDevicesSearched;
-
-        if (diagnostics) {
-            ++diagnostics->devicesSearched;
-        }
-
-        const auto candidateSourceStart = Clock::now();
-
-        /*
-         * Candidate filtering via ranked sources.
-         *
-         * Candidate sources include:
-         *   - bigram postings for 2-byte keywords,
-         *   - trigram postings for >=3-byte keywords,
-         *   - extension index candidates for ext:/extension: filters.
-         *
-         * Process the smallest useful source first to keep the refinement set
-         * small. Extension sources are added only when their estimated cost is
-         * low enough; otherwise extension filtering is deferred to refinement.
-         * Correctness is unchanged because every result is still checked against
-         * the full query before it is returned.
-         */
-        std::vector<uint32_t> candidates;
-        bool firstSource = true;
-        bool indexedSourcesUsed = false;
-        bool skipDevice = false;
-
-        const std::vector<CandidateSource> candidateSources =
-            candidateSourcesForDevice(
-                *indexPtr,
-                queryKeywords,
-                queryPhrases,
-                extensionFilter,
-                diagnostics
-            );
-
-        for (const CandidateSource& source : candidateSources) {
-            indexedSourcesUsed = true;
-
-            if (!intersectCandidateSetWithSource(
-                    *indexPtr,
-                    source,
-                    extensionFilter,
-                    candidates,
-                    firstSource,
-                    diagnostics
-            )) {
-                skipDevice = true;
-
-                if (diagnostics && source.estimatedCount == 0) {
-                    ++diagnostics->emptyPostingListSkips;
-                }
-
-                break;
-            }
-
-            if (candidates.empty()) {
-                skipDevice = true;
-                break;
-            }
-        }
-
-        if (skipDevice) {
-            candidateSourceMs += elapsedMsSince(candidateSourceStart);
-            continue;
-        }
-
-        candidateSourceMs += elapsedMsSince(candidateSourceStart);
-        debugCandidateCountBeforeRefine += candidates.size();
-
-        if (diagnostics) {
-            diagnostics->candidateCountBeforeRefine += candidates.size();
-        }
-
-        const auto refinementStart = Clock::now();
-
-        /*
-         * Refinement phase.
-         *
-         * If no indexed candidate source was available for this device, scan
-         * either extension candidates or all records. Otherwise, refine only the
-         * records that survived candidate-source intersection.
-         */
-        auto resultCallback = [&](uint32_t recordIdx) {
-            ++debugRefinementChecks;
-
-            if (diagnostics) {
-                ++diagnostics->refinementChecks;
-            }
-
-            if (indexPtr->isDeletedRecord(recordIdx)) {
-                return;
-            }
-
-            const auto& rec = indexPtr->fileRecords[recordIdx];
-            const bool isDirectory = (rec.flags & FileRecord_IsDir) != 0;
-
-            if (foldersOnly && !isDirectory) {
-                return;
-            }
-
-            if (filesOnly && isDirectory) {
-                return;
-            }
-
-            if (!recordMatchesStructuredFilters(rec, parsedQuery)) {
-                return;
-            }
-
-            // Extension filters apply to files only. Reject directories before
-            // touching the string pool or scanning the name for a final extension.
-            if (hasExtensionFilter && isDirectory) {
-                return;
-            }
-
-            const std::string_view lowercaseName =
-                indexPtr->lowercaseRecordName(rec, recordIdx);
-
-            if (lowercaseName.empty()) {
-                return;
-            }
-
-            if (hasExtensionFilter &&
-                !matchesFileExtensionFilter(rec, lowercaseName, extensionFilter)) {
-                return;
-            }
-
-            std::string_view name;
-
-            if (options.matchCase) {
-                if (rec.nameOffset + rec.nameLen > indexPtr->stringPool.size()) {
-                    return;
-                }
-
-                name = std::string_view(
-                    &indexPtr->stringPool[rec.nameOffset],
-                    rec.nameLen
-                );
-            } else {
-                name = lowercaseName;
-            }
-
-            for (const auto& queryKeyword : queryKeywords) {
-                const std::string& kw = options.matchCase
-                    ? queryKeyword.text
-                    : queryKeyword.lowercaseText;
-
-                if (!matchesKeyword(name, kw, options)) {
-                    return;
-                }
-            }
-
-            for (const auto& queryPhrase : queryPhrases) {
-                const std::string& phrase = options.matchCase
-                    ? queryPhrase.text
-                    : queryPhrase.lowercaseText;
-
-                if (!matchesPhrase(name, phrase, options)) {
-                    return;
-                }
-            }
-
-            appendResult(*indexPtr, recordIdx);
-        };
-
-        if (!indexedSourcesUsed) {
-            /*
-             * No ranked candidate source was available for this device.
-             *
-             * This usually means every keyword is shorter than the indexed
-             * n-gram widths currently available, for example a one-character
-             * query, or that no useful indexed source survived planning. If an
-             * extension filter exists but was not added as a ranked source,
-             * collect extension candidates here; otherwise scan the device
-             * records linearly and let refinement apply the query.
-             *
-             * Correctness does not depend on whether a filter was used as a
-             * candidate source. All query terms, type filters, and extension
-             * filters are still checked during refinement.
-             */
-            if (hasExtensionFilter) {
-                const auto extensionCandidates =
-                    collectExtensionCandidates(*indexPtr, extensionFilter);
-
-                if (diagnostics) {
-                    ++diagnostics->extensionSourcesUsed;
-                    diagnostics->extensionSourceDedupCandidateCount += extensionCandidates.size();
-                }
-
-                for (const uint32_t recordIdx : extensionCandidates) {
-                    resultCallback(recordIdx);
-                }
-            } else {
-                if (diagnostics) {
-                    ++diagnostics->linearScanDevices;
-                }
-
-                // Last-resort linear scan when no indexed candidate source applies.
-                for (uint32_t i = 0; i < static_cast<uint32_t>(indexPtr->fileRecords.size()); ++i) {
-                    resultCallback(i);
-                }
-            }
-        } else {
-            /*
-             * Refine only the records that survived candidate-source intersection.
-             * The candidate set may come from bigrams, trigrams, extension buckets,
-             * or a combination of those sources.
-             */
-            for (uint32_t idx : candidates) {
-                resultCallback(idx);
-            }
-        }
-
-        refinementMs += elapsedMsSince(refinementStart);
-    }
-
-    debugResultCount = results.size();
-
-    if (diagnostics) {
-        diagnostics->resultCount = results.size();
-        diagnostics->candidateCountBeforeRefine = debugCandidateCountBeforeRefine;
-    }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    const qint64 totalMs = elapsedMsSince(searchStart);
-    if (totalMs >= 10) {
-        std::cerr << "performTrigramSearch timing"
-                  << " query=\"" << query << "\""
-                  << " keywords=" << debugKeywordCount
-                  << " devices=" << debugDevicesSearched
-                  << " candidatesBeforeRefine=" << debugCandidateCountBeforeRefine
-                  << " refinementChecks=" << debugRefinementChecks
-                  << " results=" << debugResultCount
-                  << " total=" << totalMs << "ms"
-                  << " parseAndSetup=" << parseAndSetupMs << "ms"
-                  << " candidateSource=" << candidateSourceMs << "ms"
-                  << " refinement=" << refinementMs << "ms"
-                  << "\n";
-    }
-#endif
-
-    return results;
+bool IndexController::contains(std::string_view a, std::string_view b) {
+    return a.find(b) != std::string_view::npos;
+}
+std::string IndexController::normalizeExtensionToken(std::string_view extension) {
+    while (!extension.empty() && extension.front() == '.')
+        extension.remove_prefix(1);
+    std::string out;
+    for (unsigned char c : extension)
+        if (!std::isspace(c) && c != ';' && c != ',')
+            out += char(lower(c));
+    return out;
+}
+std::string_view IndexController::finalExtension(std::string_view name) {
+    auto p = name.rfind('.');
+    return p == std::string_view::npos || p == 0 || p + 1 == name.size() ? std::string_view{}
+                                                                         : name.substr(p + 1);
+}
+bool IndexController::matchesFileExtensionFilter(const FileRecord &r, std::string_view name,
+                                                 const ExtensionSet &extensions) {
+    if (extensions.empty()) return true;
+    if (r.flags & FileRecord_IsDir) return false;
+    auto dot = name.rfind('.');
+    auto ext = dot == std::string_view::npos ? std::string_view() : name.substr(dot+1);
+    return extensions.contains(folded(ext));
 }
 
-IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
-    const std::string& query,
-    SearchOptions options,
-    SearchDiagnostics* diagnostics
-) {
-#ifdef KERYTHING_ENABLE_LOGGING
-    const auto regexSearchStart = Clock::now();
-#endif
-
-    if (diagnostics) {
-        *diagnostics = {};
+namespace {
+std::string regexPattern(const IC::ParsedSearchQuery &parsed) {
+    std::string out;
+    for (auto &token : parsed.keywords) {
+        if (!out.empty())
+            out += ' ';
+        out += token;
     }
-
-    std::shared_lock lock(indexMutex_);
-
-    RegexSearchResult searchResult;
-    std::vector<RecordHandle>& results = searchResult.records;
-
-    const ParsedSearchQuery parsedQuery =
-        parseSearchQuery(query, SearchQueryParseMode::Regex);
-    const std::vector<std::string>& regexTokens = parsedQuery.keywords;
-    const ExtensionSet& extensionFilter = parsedQuery.extensions;
-    const bool hasExtensionFilter = !extensionFilter.empty();
-    const bool foldersOnly = parsedQuery.foldersOnly;
-    const bool filesOnly = parsedQuery.filesOnly;
-
-    if (parsedQuery.invalidStructuredFilter) {
-        return searchResult;
-    }
-
-    // No indexed item can be both a file and a folder.
-    if (filesOnly && foldersOnly) {
-        return searchResult;
-    }
-
-    // Extension filters are file-only, so this combination can never match.
-    if (foldersOnly && hasExtensionFilter) {
-        return searchResult;
-    }
-
-    auto appendResult = [&results](const DeviceIndex& index, uint32_t recordIdx) {
-        if (index.indexId > RecordHandle::MaxIndexId) {
-            return;
-        }
-
-        if (index.isDeletedRecord(recordIdx)) {
-            return;
-        }
-
-        const auto indexId = static_cast<uint16_t>(index.indexId);
-        const auto generation = static_cast<uint8_t>(index.generation);
-
-        if (index.mountPoints.isEmpty()) {
-            results.push_back({
-                recordIdx,
-                indexId,
-                generation,
-                RecordHandle::NoMountPoint
-            });
-            return;
-        }
-
-        if (!index.usesNamespaceAwareMountExpansion()) {
-            const int mountPointCount = std::min<int>(
-                index.mountPoints.size(),
-                RecordHandle::MaxMountPointIdx + 1
-            );
-
-            for (int mountPointIdx = 0; mountPointIdx < mountPointCount; ++mountPointIdx) {
-                results.push_back({
-                    recordIdx,
-                    indexId,
-                    generation,
-                    static_cast<uint8_t>(mountPointIdx)
-                });
-            }
-
-            return;
-        }
-
-        index.forEachVisibleMountPointForRecord(
-            recordIdx,
-            [&](int mountPointIdx) {
-                results.push_back({
-                    recordIdx,
-                    indexId,
-                    generation,
-                    static_cast<uint8_t>(mountPointIdx)
-                });
-            }
-        );
-    };
-
-    if (regexTokens.empty()) {
-        for (const auto& [indexId, indexPtr] : indexByIndexId_) {
-            Q_UNUSED(indexId);
-
-            if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
-                continue;
-            }
-
-            collectRecordsMatchingNonKeywordFilters(
-                *indexPtr,
-                extensionFilter,
-                parsedQuery,
-                foldersOnly,
-                filesOnly,
-                appendResult
-            );
-        }
-
-        return searchResult;
-    }
-
-    const std::string regexPattern = regexPatternFromParsedQuery(parsedQuery);
-
-    /*
-     * Fast path for the common interactive case where regex mode is enabled but
-     * the user has only typed a plain literal fragment so far, e.g. "holiday".
-     *
-     * Restrict this to a single regex token for now. Regex "foo bar" means a
-     * literal space between foo and bar, while normal search would mean
-     * "foo AND bar", so routing multi-token regex patterns through normal search
-     * would change semantics.
-     */
-    if (regexTokens.size() == 1) {
-        if (const std::optional<std::string> literal =
-                plainRegexLiteralText(regexPattern)) {
-            SearchOptions literalOptions = options;
-
-            /*
-             * Regex search does not apply normal whole-word semantics. Keep the
-             * fast path behavior aligned with regex PartialMatch by disabling
-             * whole-word refinement here.
-             */
-            literalOptions.matchWholeWord = false;
-
-            const std::string fastPathQuery =
-                searchQueryForPlainRegexLiteralFastPath(
-                    parsedQuery,
-                    *literal
-                );
-
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cerr << "performRegexSearchWithError"
-                      << " plain literal fast path"
-                      << " query=" << query
-                      << " literal=" << *literal
-                      << "\n";
-#endif
-
-            searchResult.records =
-                performTrigramSearch(
-                    fastPathQuery,
-                    literalOptions,
-                    diagnostics
-                );
-
-            return searchResult;
-        }
-    }
-
-    const std::string prefilterPattern = asciiLowercaseCopy(regexPattern);
-
-    re2::RE2 regex(regexPattern, kerythingRegexOptions(options));
-
-    if (!regex.ok()) {
-        searchResult.errorText = QString::fromStdString(regex.error());
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cerr << "performRegexSearchWithError"
-                  << " invalid regex"
-                  << " query=" << query
-                  << " error=" << regex.error()
-                  << " elapsed=" << elapsedMsSince(regexSearchStart)
-                  << "ms\n";
-#endif
-
-        return searchResult;
-    }
-
-    /*
-     * Regex prefilters are correctness-sensitive optimizations. They may only
-     * restrict candidates using facts that are mandatory for every possible
-     * match. If a safe mandatory literal or extension cannot be proven, the
-     * corresponding prefilter is omitted and RE2 remains the source of truth
-     * during refinement.
-     */
-    const RegexPrefilterPlan regexPrefilterPlan =
-        buildRegexPrefilterPlan(regexPattern, prefilterPattern);
-
-    const EffectiveExtensionFilter effectiveExtensionFilter =
-        combineExplicitAndRegexExtensionFilters(
-            extensionFilter,
-            regexPrefilterPlan.requiredExtensions
-        );
-
-    if (foldersOnly && effectiveExtensionFilter.hasFilter()) {
-        return searchResult;
-    }
-
-    if (effectiveExtensionFilter.impossible) {
-        if (diagnostics) {
-            diagnostics->hasExtensionFilter = true;
-            diagnostics->resultCount = 0;
-        }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cerr << "regex search prefilter"
-                  << " pattern=" << regexPattern
-                  << " impossible extension intersection"
-                  << " elapsed=" << elapsedMsSince(regexSearchStart)
-                  << "ms\n";
-#endif
-
-        return searchResult;
-    }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "regex search prefilter"
-              << " pattern=" << regexPattern
-              << " requiredLiterals=" << regexPrefilterPlan.requiredLiterals.size()
-              << " requiredExtensions="
-              << (regexPrefilterPlan.requiredExtensions
-                  ? regexPrefilterPlan.requiredExtensions->size()
-                  : 0)
-              << " effectiveExtensions=" << effectiveExtensionFilter.extensions.size()
-              << "\n";
-#endif
-
-    for (const auto& [indexId, indexPtr] : indexByIndexId_) {
-        Q_UNUSED(indexId);
-
-        if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
-            continue;
-        }
-
-        if (diagnostics) {
-            ++diagnostics->devicesSearched;
-        }
-
-        const DeviceIndex& index = *indexPtr;
-
-        std::vector<uint32_t> candidates;
-        bool firstSource = true;
-        bool indexedSourcesUsed = false;
-        bool skipDevice = false;
-
-        const std::vector<RankedRegexSource> rankedSources =
-            rankedRegexSourcesForDevice(
-                index,
-                regexPrefilterPlan,
-                effectiveExtensionFilter
-            );
-
-        for (const RankedRegexSource& rankedSource : rankedSources) {
-            indexedSourcesUsed = true;
-
-            if (!intersectCandidateSetWithRegexSource(
-                    index,
-                    rankedSource,
-                    effectiveExtensionFilter,
-                    candidates,
-                    firstSource,
-                    diagnostics
-            )) {
-                skipDevice = true;
-
-                if (diagnostics && rankedSource.source.estimatedCount == 0) {
-                    ++diagnostics->emptyPostingListSkips;
-                }
-
-                break;
-            }
-
-            if (candidates.empty()) {
-                skipDevice = true;
-                break;
-            }
-
-            /*
-             * Once the candidate set is reasonably small, RE2 refinement is usually
-             * cheaper than intersecting more posting lists. This is only a performance
-             * heuristic; correctness is unchanged because RE2 still checks every
-             * surviving candidate.
-             */
-            static constexpr std::size_t RegexCandidateEarlyRefineLimit = 50'000;
-            if (candidates.size() <= RegexCandidateEarlyRefineLimit) {
-                break;
-            }
-        }
-
-        if (skipDevice) {
-            continue;
-        }
-
-        auto resultCallback = [&](uint32_t recordIdx) {
-            if (diagnostics) {
-                ++diagnostics->refinementChecks;
-            }
-
-            if (recordIdx >= index.fileRecords.size()) {
-                return;
-            }
-
-            if (index.isDeletedRecord(recordIdx)) {
-                return;
-            }
-
-            const FileRecord& rec = index.fileRecords[recordIdx];
-            const bool isDirectory = (rec.flags & FileRecord_IsDir) != 0;
-
-            if (foldersOnly && !isDirectory) {
-                return;
-            }
-
-            if (filesOnly && isDirectory) {
-                return;
-            }
-
-            if (!recordMatchesStructuredFilters(rec, parsedQuery)) {
-                return;
-            }
-
-            if (effectiveExtensionFilter.hasFilter() && isDirectory) {
-                return;
-            }
-
-            const std::string_view lowercaseName =
-                index.lowercaseRecordName(rec, recordIdx);
-
-            if (lowercaseName.empty()) {
-                return;
-            }
-
-            if (effectiveExtensionFilter.hasFilter() &&
-                !matchesFileExtensionFilter(
-                    rec,
-                    lowercaseName,
-                    effectiveExtensionFilter.extensions
-                )) {
-                return;
-            }
-
-            if (rec.nameOffset + rec.nameLen > index.stringPool.size()) {
-                return;
-            }
-
-            const std::string_view name(
-                &index.stringPool[rec.nameOffset],
-                rec.nameLen
-            );
-
-            /*
-             * Candidate sources may use only the rarest few grams from each
-             * mandatory literal. Before invoking RE2, cheaply verify that the
-             * full mandatory literal runs are actually present.
-             *
-             * For case-insensitive regex searches, check lowercased literals
-             * against the lowercased filename. For case-sensitive regex searches,
-             * check the original-case literals against the original filename.
-             */
-            if (options.matchCase) {
-                if (!containsAllRequiredRegexLiterals(
-                        name,
-                        regexPrefilterPlan.caseSensitiveRequiredLiterals
-                    )) {
-                    return;
-                }
-            } else {
-                if (!containsAllRequiredRegexLiterals(
-                        lowercaseName,
-                        regexPrefilterPlan.requiredLiterals
-                    )) {
-                    return;
-                }
-            }
-
-            const re2::StringPiece input(name.data(), static_cast<int>(name.size()));
-            if (!re2::RE2::PartialMatch(input, regex)) {
-                return;
-            }
-
-            appendResult(index, recordIdx);
-        };
-
-        if (indexedSourcesUsed) {
-            if (diagnostics) {
-                diagnostics->candidateCountBeforeRefine += candidates.size();
-            }
-
-            for (const uint32_t recordIdx : candidates) {
-                resultCallback(recordIdx);
-            }
-            continue;
-        }
-
-        const std::vector<uint32_t> fallbackCandidates =
-            collectBestFallbackRegexCandidates(
-                index,
-                effectiveExtensionFilter,
-                diagnostics
-            );
-
-        if (!fallbackCandidates.empty()) {
-            for (const uint32_t recordIdx : fallbackCandidates) {
-                resultCallback(recordIdx);
-            }
-            continue;
-        }
-
-        if (diagnostics) {
-            ++diagnostics->linearScanDevices;
-        }
-
-        for (uint32_t recordIdx = 0;
-             recordIdx < static_cast<uint32_t>(index.fileRecords.size());
-             ++recordIdx) {
-            resultCallback(recordIdx);
-        }
-    }
-
-    if (diagnostics) {
-        diagnostics->resultCount = results.size();
-    }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "performRegexSearchWithError"
-              << " query=" << query
-              << " results=" << results.size()
-              << " elapsed=" << elapsedMsSince(regexSearchStart)
-              << "ms\n";
-#endif
-
-    return searchResult;
+    return out;
 }
-
-std::optional<QString> IndexController::validateRegexSearchQuery(
-    const std::string& query,
-    SearchOptions options
-) const {
-    const ParsedSearchQuery parsedQuery =
-        parseSearchQuery(query, SearchQueryParseMode::Regex);
-
-    if (parsedQuery.keywords.empty()) {
-        return std::nullopt;
-    }
-
-    const std::string regexPattern = regexPatternFromParsedQuery(parsedQuery);
-
-    re2::RE2 regex(regexPattern, kerythingRegexOptions(options));
-
-    if (regex.ok()) {
-        return std::nullopt;
-    }
-
-    return QString::fromStdString(regex.error());
+re2::RE2::Options regexOptions(const IC::SearchOptions &options) {
+    re2::RE2::Options out;
+    out.set_log_errors(false);
+    out.set_case_sensitive(options.matchCase);
+    return out;
 }
-
-std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
-    std::vector<RecordHandle> results,
-    int column,
-    Qt::SortOrder sortOrder
-) const {
-    SortScratch scratch;
-    return sortSearchResults(std::move(results), column, sortOrder, scratch);
-}
-
-std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
-    std::vector<RecordHandle> results,
-    int column,
-    Qt::SortOrder sortOrder,
-    SortScratch& scratch
-) const {
-    if (results.size() < 2) {
-        return results;
+} // namespace
+namespace {
+// Query-local streaming substring states. Only parent-directory states are
+// memoized; filenames and mounted paths are never duplicated into a path pool.
+struct PathPlan {
+    const IC::DeviceIndex &device;
+    std::string term;
+    std::vector<uint32_t> failure, baseStates;
+    QueryArray<uint32_t> cache;
+    std::size_t lastSlash = 0;
+    const std::vector<uint8_t> &primary;
+    const std::vector<std::string> &mounts;
+    bool matchCase;
+    static constexpr uint32_t Found = 0x80000000, Broken = 0x40000000;
+    PathPlan(const IC::DeviceIndex &d, const std::string &t, const std::vector<uint8_t> &p,
+             const std::vector<std::string> &m, bool sensitive)
+        : device(d), term(t), failure(t.size()), cache(d.fileRecords.size()), primary(p), mounts(m),
+          matchCase(sensitive) {
+        for (uint32_t i = 1, j = 0; i < term.size(); ++i) {
+            while (j && term[i] != term[j])
+                j = failure[j - 1];
+            if (term[i] == term[j])
+                ++j;
+            failure[i] = j;
+        }
+        lastSlash = term.rfind('/');
+        for (auto &mount : mounts)
+            baseStates.push_back(feed(0, mount));
+        baseStates.push_back(feed(0, "/"));
     }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    const auto sortStart = Clock::now();
-    qint64 setupOrderMs = 0;
-    qint64 keyBuildMs = 0;
-    qint64 sortOnlyMs = 0;
-#endif
-
-    static constexpr std::size_t ParallelSortThreshold = 500;
-
-    auto handleLess = [](const RecordHandle& a, const RecordHandle& b) {
-        if (a.indexId != b.indexId) {
-            return a.indexId < b.indexId;
+    uint32_t feed(uint32_t state, std::string_view text) const {
+        if (state & Found)
+            return Found;
+        for (unsigned char byte : text) {
+            auto c = matchCase ? byte : lower(byte);
+            while (state && c != static_cast<unsigned char>(term[state]))
+                state = failure[state - 1];
+            if (c == static_cast<unsigned char>(term[state]))
+                ++state;
+            if (state == term.size())
+                return Found;
         }
-        if (a.generation != b.generation) {
-            return a.generation < b.generation;
+        return state;
+    }
+    std::string_view mountText(uint8_t mount) const {
+        return mount < mounts.size() ? std::string_view(mounts[mount]) : std::string_view("/");
+    }
+    uint32_t mountBase(uint8_t mount) const {
+        return mount < mounts.size() ? baseStates[mount] : baseStates.back();
+    }
+    uint32_t append(uint32_t state, uint32_t row, uint8_t mount, bool leaf = false) const {
+        auto &r = (*device.fileRecords.values)[row];
+        bool rootParent = r.parentRecordIdx == NoParent ||
+                          (r.parentRecordIdx < device.fileRecords.size() &&
+                           ((*device.fileRecords.values)[r.parentRecordIdx].flags & RootFlag));
+        if (!(rootParent && mountText(mount) == "/"))
+            state = feed(state, "/");
+        if (state & Found)
+            return Found;
+        if (leaf && lastSlash != std::string::npos && state <= lastSlash)
+            return 0; // a basename contains no remaining slash
+        auto text = device.recordName(row);
+        if (term.front() == '/' || leaf) {
+            for (char c : text) {
+                state = feed(state, std::string_view(&c, 1));
+                if (state & Found)
+                    return Found;
+                if (term.front() == '/' && state == 0)
+                    return 0;
+                if (leaf && lastSlash != std::string::npos && state <= lastSlash)
+                    return 0;
+            }
+            return state;
         }
-        if (a.recordIdx != b.recordIdx) {
-            return a.recordIdx < b.recordIdx;
+        return feed(state, text);
+    }
+    uint32_t parentState(uint32_t row, uint8_t mount) {
+        uint32_t base = mountBase(mount);
+        if (row == NoParent)
+            return base;
+        thread_local std::vector<uint32_t> trail;
+        trail.clear();
+        auto cur = row;
+        ParentWalkGuard guard(cur, device.fileRecords.size());
+        for (;;) {
+            if (cur >= device.fileRecords.size())
+                return Broken;
+            auto &r = (*device.fileRecords.values)[cur];
+            if (mount == primary[device.fileRecords.namespaceIndexAt(cur)]) {
+                auto saved = std::atomic_ref<uint32_t>(cache[cur]).load(std::memory_order_relaxed);
+                if (saved) {
+                    base = saved - 1;
+                    break;
+                }
+            }
+            if (r.flags & RootFlag)
+                break;
+            trail.push_back(cur);
+            if (r.parentRecordIdx == NoParent)
+                break;
+            cur = r.parentRecordIdx;
+            // A parent cycle has no path: never cache or match it.
+            if (!guard.advance(cur))
+                return Broken;
         }
-        return a.mountPointIdx < b.mountPointIdx;
+        for (auto it = trail.rbegin(); it != trail.rend(); ++it) {
+            base = append(base, *it, mount);
+            auto &r = (*device.fileRecords.values)[*it];
+            if (mount == primary[device.fileRecords.namespaceIndexAt(*it)])
+                std::atomic_ref<uint32_t>(cache[*it]).store(base + 1, std::memory_order_relaxed);
+        }
+        return base;
+    }
+    bool matches(uint32_t row, uint8_t mount) {
+        auto &r = (*device.fileRecords.values)[row];
+        if (r.flags & RootFlag)
+            return mountBase(mount) & Found;
+        const auto parent = parentState(r.parentRecordIdx, mount);
+        if (parent == Broken)
+            return false;
+        return append(parent, row, mount, true) & Found;
+    }
+};
+} // namespace
+namespace {
+// Folder-column order: (parent folder path, name, key). Each distinct
+// (device, parent, mount) path is built once and ranked, instead of building
+// two full paths per comparison. Returns false when cancelled mid-sort.
+bool sortKeysByFolder(const IC::SearchWorld &w, uint32_t *keys, std::size_t count,
+                      const std::shared_ptr<std::atomic_bool> &cancellation) {
+    auto stopped = [&] { return cancellation && cancellation->load(std::memory_order_relaxed); };
+    if (count < 2) return !stopped();
+    tbb::task_group_context context;
+    tbb::task_group group(context);
+    bool cancelled = false;
+    auto run = [&](auto &&work) {
+        if (cancelled) return;
+        searchArena().execute([&] { group.run_and_wait(work); });
+        cancelled = context.is_group_execution_cancelled() || stopped();
     };
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    const auto setupOrderStart = Clock::now();
-#endif
-
-    scratch.resultsOrder.resize(results.size());
-    std::iota(scratch.resultsOrder.begin(), scratch.resultsOrder.end(), uint32_t{0});
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    setupOrderMs = elapsedMsSince(setupOrderStart);
-#endif
-
-    auto& resultsOrder = scratch.resultsOrder;
-
-    auto sortOrderIndices = [&](auto&& comparator) {
-#ifdef KERYTHING_ENABLE_LOGGING
-        const auto sortOnlyStart = Clock::now();
-#endif
-
-        if (resultsOrder.size() >= ParallelSortThreshold) {
-            std::sort(
-                std::execution::par,
-                resultsOrder.begin(),
-                resultsOrder.end(),
-                std::forward<decltype(comparator)>(comparator)
-            );
-        } else {
-            std::sort(
-                resultsOrder.begin(),
-                resultsOrder.end(),
-                std::forward<decltype(comparator)>(comparator)
-            );
-        }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        sortOnlyMs += elapsedMsSince(sortOnlyStart);
-#endif
+    auto check = [&] {
+        if (stopped()) context.cancel_group_execution();
     };
-
-    if (column == SearchResultColumn::Name) {
-        struct NameKey {
-            std::string_view nameKey;
-            bool valid = false;
-        };
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        const auto keyBuildStart = Clock::now();
-#endif
-
-        std::vector<NameKey> keys(results.size());
-
-        {
-            std::shared_lock lock(indexMutex_);
-
-            for (size_t i = 0; i < results.size(); ++i) {
-                const auto& handle = results[i];
-                auto& key = keys[i];
-
-                const auto* device = deviceIndexUnlocked(handle.indexId);
-                if (!device ||
-                    !device->isReady ||
-                    static_cast<uint8_t>(device->generation) != handle.generation ||
-                    handle.recordIdx >= device->fileRecords.size() ||
-                    device->isDeletedRecord(handle.recordIdx)) {
-                    continue;
-                }
-
-                const auto& record = device->fileRecords[handle.recordIdx];
-
-                if (record.nameOffset + record.nameLen > device->stringPool.size()) {
-                    continue;
-                }
-
-                key.nameKey = device->lowercaseRecordName(record, handle.recordIdx);
-                key.valid = true;
+    auto deviceOf = [&](uint32_t key) {
+        return std::size_t(std::upper_bound(w.offsets.begin(), w.offsets.end(), key & RecordMask) -
+                           w.offsets.begin() - 1);
+    };
+    // (device << 40) | (mount << 32) | parent row (NoParent for top-level rows)
+    std::vector<uint64_t> parents(count);
+    run([&] {
+        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, count, 4096), [&](const auto &range) {
+            check();
+            for (auto i = range.begin(); i != range.end(); ++i) {
+                uint32_t row = 0;
+                const auto *d = w.decode(keys[i], row);
+                const uint32_t parent = (*d->fileRecords.values)[row].parentRecordIdx;
+                parents[i] = (uint64_t(deviceOf(keys[i])) << 40) | (uint64_t(keys[i] >> 24) << 32) | parent;
+            }
+        });
+    });
+    std::vector<uint64_t> unique;
+    run([&] {
+        unique = parents;
+        tbb::parallel_sort(unique.begin(), unique.end());
+        unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+    });
+    std::vector<std::string> paths(unique.size());
+    run([&] {
+        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, unique.size(), 256), [&](const auto &range) {
+            check();
+            for (auto i = range.begin(); i != range.end(); ++i) {
+                const auto &d = *w.devices[unique[i] >> 40];
+                const auto mount = int((unique[i] >> 32) & 0xff);
+                const auto parent = uint32_t(unique[i]);
+                paths[i] = d.mountedPathForMountPointIndex(mount, d.getFullPath(parent)).toStdString();
+            }
+        });
+    });
+    std::vector<uint32_t> ranks(unique.size());
+    run([&] {
+        std::vector<uint32_t> byPath(unique.size());
+        std::iota(byPath.begin(), byPath.end(), 0);
+        tbb::parallel_sort(byPath.begin(), byPath.end(), [&](uint32_t a, uint32_t b) {
+            const int c = compareNames(paths[a], paths[b]);
+            return c ? c < 0 : a < b;
+        });
+        uint32_t rank = 0;
+        for (std::size_t i = 0; i < byPath.size(); ++i) {
+            if (i && compareNames(paths[byPath[i - 1]], paths[byPath[i]]) != 0) ++rank;
+            ranks[byPath[i]] = rank;
+        }
+    });
+    std::vector<std::pair<uint32_t, uint32_t>> ranked(count);
+    run([&] {
+        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, count, 4096), [&](const auto &range) {
+            check();
+            for (auto i = range.begin(); i != range.end(); ++i) {
+                const auto at = std::lower_bound(unique.begin(), unique.end(), parents[i]) - unique.begin();
+                ranked[i] = {ranks[at], keys[i]};
+            }
+        });
+    });
+    std::vector<uint64_t>().swap(parents);
+    run([&] {
+        tbb::parallel_sort(ranked.begin(), ranked.end(), [&](const auto &a, const auto &b) {
+            if (a.first != b.first) return a.first < b.first;
+            uint32_t ar = 0, br = 0;
+            const auto *ad = w.decode(a.second, ar), *bd = w.decode(b.second, br);
+            const int c = compareNames(ad->recordName(ar), bd->recordName(br));
+            return c ? c < 0 : a.second < b.second;
+        });
+    });
+    if (cancelled) return false;
+    for (std::size_t i = 0; i < count; ++i) keys[i] = ranked[i].second;
+    return true;
+}
+} // namespace
+#include "SearchProgram.inc"
+#include "SearchLiveResults.inc"
+IndexController::SearchResultPtr
+IndexController::searchSortedSimple(const std::string &query, const SearchOptions &options, int column,
+                              Qt::SortOrder sort, std::shared_ptr<std::atomic_bool> cancellation) const {
+    auto out = std::make_shared<SearchResultSet>();
+    {
+        std::shared_lock lock(indexMutex_);
+        out->world_ = world_;
+    }
+    out->query_=query;out->options_=options;
+    auto stopped = [&] { return cancellation && cancellation->load(std::memory_order_relaxed); };
+    if (stopped()) {
+        out->cancelled = true;
+        return out;
+    }
+    auto first = query.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        // An empty result has no handles to resolve. Do not pin a retired
+        // index/order world while repeated live publications replace it.
+        out->world_.reset();
+        return out;
+    }
+    auto text = query.substr(first, query.find_last_not_of(" \t\r\n") - first + 1);
+    auto parsed =
+        parseSearchQuery(text, options.useRegex ? SearchQueryParseMode::Regex : SearchQueryParseMode::Normal);
+    for(const auto& range:parsed.modifiedTimeFilters)out->dateRanges_.emplace_back(range.minInclusive,range.maxExclusive);
+    if (parsed.invalidStructuredFilter || (parsed.filesOnly && parsed.foldersOnly))
+        return out;
+    std::vector<std::string> names, paths;
+    std::unique_ptr<re2::RE2> regex;
+    if (options.useRegex) {
+        auto pattern = regexPattern(parsed);
+        if (!pattern.empty()) {
+            regex = std::make_unique<re2::RE2>(pattern, regexOptions(options));
+            if (!regex->ok()) {
+                out->errorText = QString::fromStdString(regex->error());
+                return out;
             }
         }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        keyBuildMs = elapsedMsSince(keyBuildStart);
-#endif
-
-        auto lessByIndex = [&](uint32_t lhs, uint32_t rhs) {
-            const auto& a = keys[lhs];
-            const auto& b = keys[rhs];
-
-            if (!a.valid || !b.valid) {
-                return handleLess(results[lhs], results[rhs]);
-            }
-
-            if (a.nameKey != b.nameKey) {
-                return a.nameKey < b.nameKey;
-            }
-
-            return handleLess(results[lhs], results[rhs]);
-        };
-
-        if (sortOrder == Qt::AscendingOrder) {
-            sortOrderIndices(lessByIndex);
-        } else {
-            sortOrderIndices([&](uint32_t lhs, uint32_t rhs) {
-                return lessByIndex(rhs, lhs);
-            });
-        }
-    } else if (column == SearchResultColumn::Path) {
-        struct PathKey {
-            std::string pathKey;
-            bool valid = false;
-        };
-
-        std::vector<PathKey> keys(results.size());
-
-        {
-            std::shared_lock lock(indexMutex_);
-
-            for (size_t i = 0; i < results.size(); ++i) {
-                const auto& handle = results[i];
-                auto& key = keys[i];
-
-                const auto* device = deviceIndexUnlocked(handle.indexId);
-                if (!device ||
-                    !device->isReady ||
-                    static_cast<uint8_t>(device->generation) != handle.generation ||
-                    handle.recordIdx >= device->fileRecords.size() ||
-                    device->isDeletedRecord(handle.recordIdx)) {
-                    continue;
-                }
-
-                const auto& record = device->fileRecords[handle.recordIdx];
-                const std::string parentPath =
-                    device->getFullPath(record.parentRecordIdx);
-
-                if (handle.mountPointIdx != RecordHandle::NoMountPoint &&
-                    handle.mountPointIdx < static_cast<uint8_t>(device->mountPoints.size())) {
-                    key.pathKey = device->mountedPathForMountPointIndex(
-                        static_cast<int>(handle.mountPointIdx),
-                        parentPath
-                    ).toStdString();
-                } else {
-                    key.pathKey = parentPath;
-                }
-
-                key.valid = true;
-            }
-        }
-
-        auto lessByIndex = [&](uint32_t lhs, uint32_t rhs) {
-            const auto& a = keys[lhs];
-            const auto& b = keys[rhs];
-
-            if (!a.valid || !b.valid) {
-                return handleLess(results[lhs], results[rhs]);
-            }
-
-            if (a.pathKey != b.pathKey) {
-                return a.pathKey < b.pathKey;
-            }
-
-            return handleLess(results[lhs], results[rhs]);
-        };
-
-        if (sortOrder == Qt::AscendingOrder) {
-            sortOrderIndices(lessByIndex);
-        } else {
-            sortOrderIndices([&](uint32_t lhs, uint32_t rhs) {
-                return lessByIndex(rhs, lhs);
-            });
-        }
-    } else if (column == SearchResultColumn::Size ||
-               column == SearchResultColumn::DateModified) {
-        scratch.numericKeys.clear();
-        scratch.numericKeys.resize(results.size());
-
-        auto& numericKeys = scratch.numericKeys;
-
-        {
-            std::shared_lock lock(indexMutex_);
-
-            for (size_t i = 0; i < results.size(); ++i) {
-                const auto& handle = results[i];
-
-                const auto* device = deviceIndexUnlocked(handle.indexId);
-                if (!device ||
-                    !device->isReady ||
-                    static_cast<uint8_t>(device->generation) != handle.generation ||
-                    handle.recordIdx >= device->fileRecords.size() ||
-                    device->isDeletedRecord(handle.recordIdx)) {
-                    continue;
-                }
-
-                const auto& record = device->fileRecords[handle.recordIdx];
-                numericKeys[i] = column == SearchResultColumn::Size
-                    ? record.size
-                    : record.modificationTime;
-            }
-        }
-
-        auto lessByIndex = [&](uint32_t lhs, uint32_t rhs) {
-            const auto aKey = numericKeys[lhs];
-            const auto bKey = numericKeys[rhs];
-
-            if (aKey != bKey) {
-                return sortOrder == Qt::AscendingOrder
-                    ? aKey < bKey
-                    : aKey > bKey;
-            }
-
-            return handleLess(results[lhs], results[rhs]);
-        };
-
-        sortOrderIndices(lessByIndex);
     } else {
-        return results;
+        auto add = [&](const std::string &t) {
+            if (t == "*.*")
+                return;
+            (t.find('/') == std::string::npos ? names : paths).push_back(options.matchCase ? t : folded(t));
+        };
+        for (auto &t : parsed.keywords)
+            add(t);
+        for (auto &t : parsed.phrases)
+            add(t);
     }
+    if (!options.matchWholeWord)
+        std::erase(paths, std::string("/")); // every mounted/filesystem path is absolute
+    std::vector<NameTerm> nameTerms;
+    for (auto &name : names)
+        nameTerms.emplace_back(name, options);
+    int orderIndex = column == SearchResultColumn::Size           ? 1
+                     : column == SearchResultColumn::DateModified ? 2
+                                                                  : 0;
+    out->column_ = column;
+    out->descending_ = sort == Qt::DescendingOrder;
+    out->order_ = out->world_->orders[orderIndex];
+    bool onDemand = column != SearchResultColumn::Name && column != SearchResultColumn::Size &&
+                    column != SearchResultColumn::DateModified;
+    bool all = names.empty() && paths.empty() && !regex && parsed.extensions.empty() && !parsed.filesOnly &&
+               !parsed.foldersOnly && parsed.sizeFilters.empty() && parsed.modifiedTimeFilters.empty();
+    if (all && !onDemand)
+        return out;
+    const auto &w = *out->world_;
+    const auto &order = *out->order_;
+    // Scan physical records/names contiguously, independent of selected sort.
+    // The second pass filters the saved active order using a small match-byte
+    // array. Numeric sorts no longer force random filename reads.
+    std::size_t recordCount = w.devices.empty() ? 0 : w.offsets.back() + w.devices.back()->fileRecords.size();
+    QueryArray<uint8_t> matches(recordCount), primaryMount(paths.empty() ? 0 : recordCount);
+    std::vector<std::vector<std::string>> mounts(w.devices.size());
+    std::vector<std::vector<uint8_t>> namespaceMounts(w.devices.size());
+    std::vector<std::vector<std::unique_ptr<PathPlan>>> pathPlans(w.devices.size());
+    if (!paths.empty())
+        for (std::size_t i = 0; i < w.devices.size(); ++i) {
+            auto &d = *w.devices[i];
+            for (auto &point : d.mountPoints)
+                mounts[i].push_back(QDir::cleanPath(point).toStdString());
+            auto &map = namespaceMounts[i];
+            map.resize(d.indexedFsNamespaces.size(), RecordHandle::NoMountPoint);
+            for (std::size_t ns = 0; ns < map.size(); ++ns)
+                for (int m = 0; m < std::min<int>(d.mountPoints.size(), 255); ++m) {
+                    auto mi = d.mountInfoIndexForMountPointIndex(m);
+                    if (!d.usesNamespaceAwareMountExpansion() ||
+                        (mi >= 0 && d.mounts[mi].btrfsRootId == d.indexedFsNamespaces[ns])) {
+                        map[ns] = m;
+                        break;
+                    }
+                }
+            if (!options.matchWholeWord)
+                for (auto &term : paths)
+                    pathPlans[i].push_back(
+                        std::make_unique<PathPlan>(d, term, map, mounts[i], options.matchCase));
+        }
+    auto pathMatches = [&](std::size_t device, uint32_t row, uint8_t mount) {
+        if (paths.empty())
+            return true;
+        if (!options.matchWholeWord) {
+            for (auto &plan : pathPlans[device])
+                if (!plan->matches(row, mount))
+                    return false;
+            return true;
+        }
+        auto &d = *w.devices[device];
+        auto relative = d.getFullPath(row);
+        if (relative.empty())
+            return false;
+        auto path = d.mountedPathForMountPointIndex(mount, relative).toStdString();
+        for (auto &term : paths)
+            if (!textMatch(path, term, options))
+                return false;
+        return true;
+    };
+    constexpr std::size_t Chunk = 16384;
+    struct ScanChunk {
+        std::size_t device;
+        uint32_t first, last;
+    };
+    std::vector<ScanChunk> chunks;
+    for (std::size_t i = 0; i < w.devices.size(); ++i) {
+        auto &d = *w.devices[i];
+        if (!d.isReady || !d.isSearchable())
+            continue;
+        for (std::size_t start = 0; start < d.fileRecords.size(); start += Chunk)
+            chunks.push_back({i, uint32_t(start), uint32_t(std::min(start + Chunk, d.fileRecords.size()))});
+    }
+    searchArena().execute([&] {
+        tbb::parallel_for(std::size_t(0), chunks.size(), [&](std::size_t part) {
+            auto chunk = chunks[part];
+            auto &d = *w.devices[chunk.device];
+            auto start = w.offsets[chunk.device];
+            for (uint32_t row = chunk.first; row < chunk.last; ++row) {
+                if ((row & 255) == 0 && stopped())
+                    return;
+                auto &record = (*d.fileRecords.values)[row];
+                if ((record.flags & InvalidFlag) || d.isDeletedRecord(row) || d.isHiddenRecord(row))
+                    continue;
+                bool dir = record.flags & FileRecord_IsDir;
+                if ((parsed.filesOnly && dir) || (parsed.foldersOnly && !dir))
+                    continue;
+                if (!parsed.sizeFilters.empty() || !parsed.modifiedTimeFilters.empty())
+                    if (!recordMatchesStructuredFilters(d.fileRecords[row], parsed))
+                        continue;
+                std::string_view name(d.nameData(record.nameOffset),
+                                      d.fileRecords.nameLengthAt(row));
+                bool match = true;
+                for (auto &term : nameTerms)
+                    if (!term.matches(name)) {
+                        match = false;
+                        break;
+                    }
+                if (!match)
+                    continue;
+                if (!parsed.extensions.empty() &&
+                    !matchesFileExtensionFilter(d.fileRecords[row], name, parsed.extensions))
+                    continue;
+                if (regex && !re2::RE2::PartialMatch(re2::StringPiece(name.data(), name.size()), *regex))
+                    continue;
+                uint8_t bits = 1;
+                if (paths.empty())
+                    bits = 3;
+                else {
+                    auto mount = namespaceMounts[chunk.device][d.fileRecords.namespaceIndexAt(row)];
+                    primaryMount[start + row] = mount;
+                    if (pathMatches(chunk.device, row, mount))
+                        bits |= 2;
+                }
+                matches[start + row] = bits;
+            }
+        });
+    });
+    if (stopped()) {
+        out->cancelled = true;
+        out->order_.reset();
+        return out;
+    }
+    auto accepted = [&](uint32_t key) {
+        auto global = key & RecordMask;
+        auto bits = matches[global];
+        if (!(bits & 1))
+            return false;
+        if (paths.empty() || primaryMount[global] == uint8_t(key >> 24))
+            return bool(bits & 2);
+        uint32_t row = 0;
+        auto d = w.decode(key, row);
+        auto device = std::size_t(
+            std::find_if(w.devices.begin(), w.devices.end(), [&](auto &v) { return v.get() == d; }) -
+            w.devices.begin());
+        return pathMatches(device, row, key >> 24);
+    };
+    std::vector<std::size_t> counts((order.size() + Chunk - 1) / Chunk);
+    searchArena().execute([&] {
+        tbb::parallel_for(std::size_t(0), counts.size(), [&](std::size_t block) {
+            auto end = std::min(order.size(), (block + 1) * Chunk);
+            std::size_t n = 0;
+            auto orderIt=order.begin()+block*Chunk;
+            for (std::size_t i = block * Chunk; i < end; ++i,++orderIt) {
+                if ((i & 1023) == 0 && stopped())
+                    return;
+                n += accepted(*orderIt);
+            }
+            counts[block] = n;
+        });
+    });
+    if (stopped()) {
+        out->cancelled = true;
+        out->order_.reset();
+        return out;
+    }
+    std::vector<std::size_t> offsets(counts.size() + 1);
+    for (std::size_t i = 0; i < counts.size(); ++i)
+        offsets[i + 1] = offsets[i] + counts[i];
+    out->selectedSize_ = offsets.back();
+    out->selected_ = queryArray<uint32_t>(out->selectedSize_);
+    searchArena().execute([&] {
+        tbb::parallel_for(std::size_t(0), counts.size(), [&](std::size_t block) {
+            auto end = std::min(order.size(), (block + 1) * Chunk);
+            auto dest = out->selected_.get() + offsets[block];
+            auto orderIt=order.begin()+block*Chunk;
+            for (std::size_t i = block * Chunk; i < end; ++i,++orderIt) {
+                if ((i & 1023) == 0 && stopped())
+                    return;
+                auto key = *orderIt;
+                if (accepted(key))
+                    *dest++ = key;
+            }
+        });
+    });
+    if (stopped()) {
+        out->cancelled = true;
+        out->selected_.reset();
+        out->order_.reset();
+        return out;
+    }
+    if (onDemand && column == SearchResultColumn::Path) {
+        if (!sortKeysByFolder(w, out->selected_.get(), out->selectedSize_, cancellation) || stopped()) {
+            out->cancelled = true;
+            out->selected_.reset();
+            out->order_.reset();
+        }
+    } else if (onDemand) {
+        // Only columns outside the instant-sort contract sort on demand.
+        auto less = [&](uint32_t a, uint32_t b) {
+            uint32_t ar = 0, br = 0;
+            auto ad = w.decode(a, ar), bd = w.decode(b, br);
+            auto &x = (*ad->fileRecords.values)[ar];
+            auto &y = (*bd->fileRecords.values)[br];
+            if (column == SearchResultColumn::DateCreated) {
+                if (x.creationTime != y.creationTime)
+                    return x.creationTime < y.creationTime;
+            } else if (column == SearchResultColumn::Attributes) {
+                if ((x.flags & 0x1c) != (y.flags & 0x1c))
+                    return (x.flags & 0x1c) < (y.flags & 0x1c);
+            }
+            return a < b;
+        };
+        searchArena().execute([&] {
+            tbb::parallel_sort(out->selected_.get(), out->selected_.get() + out->selectedSize_, less);
+        });
+        if (stopped()) {
+            out->cancelled = true;
+            out->selected_.reset();
+            out->order_.reset();
+        }
+    }
+    return out;
+}
 
-#ifdef KERYTHING_ENABLE_LOGGING
-    const auto applyStart = Clock::now();
+namespace {
+// Functions only the query program understands (not parseSearchQuery()).
+constexpr std::string_view programOnlyKeywords[] = {
+    "attrib:", "attr:", "attributes:", "len:", "wfn:", "whole:", "wholefilename:", "startwith:", "endwith:",
+    "infolder:", "nosubfolders:", "depth:", "root:", "count:", "diacritics:", "created:"};
+} // namespace
+IndexController::SearchResultPtr
+IndexController::searchSorted(const std::string &query, const SearchOptions &options, int column,
+                              Qt::SortOrder sort, std::shared_ptr<std::atomic_bool> cancellation,
+                              SearchResultPtr previous) const {
+    {
+    auto syntax = folded(query);
+    // The published visibility bits already apply the world's policy. Only a
+    // query policy that differs from it needs the slower per-row checks.
+    bool queryPolicy = false;
+    {
+        const IndexPolicy requested{options.includeHidden, options.includeSystem, options.excludedFolders,
+                                    options.systemFolders};
+        std::shared_lock lock(indexMutex_);
+        queryPolicy = requested.active() && !(requested == world_->policy);
+    }
+    bool advanced = nonAscii(query) || options.useRegex || options.matchPath || options.ignoreAccents ||
+        queryPolicy ||
+        std::any_of(options.macros.begin(),options.macros.end(),[&](const auto &m) {
+            return syntax.find(m.first+":") != std::string::npos;
+        }) || syntax.find_first_of("|!<>?*\"") != std::string::npos ||
+        syntax.find("dc:") != std::string::npos || syntax.find("case:") != std::string::npos ||
+        syntax.find("path:") != std::string::npos || syntax.find("parent:") != std::string::npos ||
+        syntax.find("dupe:") != std::string::npos || syntax.find("content:") != std::string::npos ||
+        syntax.find("regex:") != std::string::npos || syntax.find("ww:") != std::string::npos || syntax.find("whole-words:") != std::string::npos ||
+        syntax.find("datecreated:") != std::string::npos || syntax.find("date-created:") != std::string::npos ||
+        syntax.find("date-modified:") != std::string::npos ||
+        syntax.find("==") != std::string::npos || syntax.find("ext:") != std::string::npos || syntax.find("extension:") != std::string::npos ||
+        syntax.find("file:") != std::string::npos || syntax.find("folder:") != std::string::npos ||
+        syntax.find("files:") != std::string::npos || syntax.find("folders:") != std::string::npos ||
+        syntax.find("no-path:") != std::string::npos || syntax.find("no-case:") != std::string::npos ||
+        std::any_of(std::begin(programOnlyKeywords), std::end(programOnlyKeywords),
+                    [&](std::string_view k) { return syntax.find(k) != std::string::npos; });
+    // *.* is the no-copy all-results fast path when no visibility restriction applies.
+    if (syntax == "*.*" && !options.useRegex && !queryPolicy) advanced = false;
+    if (!advanced && !previous) return searchSortedSimple(query,options,column,sort,cancellation);
+    }
+    auto out = std::make_shared<SearchResultSet>();
+    {
+        std::shared_lock lock(indexMutex_);
+        out->world_ = world_;
+    }
+    out->query_=query;out->options_=options;
+    auto stopped = [&] { return cancellation && cancellation->load(std::memory_order_relaxed); };
+    if (stopped()) {
+        out->cancelled = true;
+        return out;
+    }
+    auto first = query.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        // An empty result has no handles to resolve. Do not pin a retired
+        // index/order world while repeated live publications replace it.
+        out->world_.reset();
+        return out;
+    }
+    auto text = query.substr(first, query.find_last_not_of(" \t\r\n") - first + 1);
+    auto program = std::make_unique<SearchProgram>(text,options);
+    if (!program->error.isEmpty()) { out->errorText = program->error; return out; }
+    for(const auto& leaf:program->leaves)if(leaf.kind==SearchProgram::Modified || leaf.kind==SearchProgram::Created)
+        out->dateRanges_.emplace_back(leaf.date.minInclusive,leaf.date.maxExclusive);
+    out->limited_ = program->limit.has_value();
+    int orderIndex = column == SearchResultColumn::Size           ? 1
+                     : column == SearchResultColumn::DateModified ? 2
+                                                                  : 0;
+    out->column_ = column;
+    out->descending_ = sort == Qt::DescendingOrder;
+    out->order_ = out->world_->orders[orderIndex];
+    bool onDemand = column != SearchResultColumn::Name && column != SearchResultColumn::Size &&
+                    column != SearchResultColumn::DateModified;
+    const auto &w = *out->world_;
+    const auto &order = *out->order_;
+    // Scan physical records/names contiguously, independent of selected sort.
+    // The second pass filters the saved active order using a small match-byte
+    // array. Numeric sorts no longer force random filename reads.
+    std::size_t recordCount = w.devices.empty() ? 0 : w.offsets.back() + w.devices.back()->fileRecords.size();
+    IndexPolicy policy{options.includeHidden,options.includeSystem,options.excludedFolders,options.systemFolders};
+    // The world policy is cached in each device's immutable visibility bits.
+    // Only an additional query policy needs ancestor checks.
+    if (policy == w.policy) policy = {};
+    bool needsPath = program->needsPath || program->hasContent || policy.active();
+    std::optional<LiveSearchRows> liveRows;
+    if(previous && previous->world_ && previous->order_ && !previous->cancelled && !previous->errorText &&
+       previous->query_==query && previous->options_==options && previous->dateRanges_==out->dateRanges_ && previous->column_==column &&
+       previous->descending_==(sort==Qt::DescendingOrder) && !policy.active() && !program->limit &&
+       std::none_of(program->leaves.begin(),program->leaves.end(),[](const auto& leaf){return leaf.kind==SearchProgram::Duplicate;}))
+        liveRows=changedSearchRows(*previous->world_,w,needsPath || program->dependsOnAncestors || column==SearchResultColumn::Path);
+    if(liveRows && liveRows->empty())return patchLiveResults(out,previous,*liveRows,[](uint32_t){return false;});
+    QueryArray<uint8_t> matches(liveRows?0:recordCount), primaryMount(needsPath && !liveRows ? recordCount : 0);
+    std::vector<std::vector<std::string>> mounts(w.devices.size());
+    std::vector<std::vector<uint8_t>> namespaceMounts(w.devices.size());
+    if (needsPath)
+        for (std::size_t i = 0; i < w.devices.size(); ++i) {
+            auto &d = *w.devices[i];
+            for (auto &point : d.mountPoints)
+                mounts[i].push_back(QDir::cleanPath(point).toStdString());
+            auto &map = namespaceMounts[i];
+            map.resize(d.indexedFsNamespaces.size(), RecordHandle::NoMountPoint);
+            for (std::size_t ns = 0; ns < map.size(); ++ns)
+                for (int m = 0; m < std::min<int>(d.mountPoints.size(), 255); ++m) {
+                    auto mi = d.mountInfoIndexForMountPointIndex(m);
+                    if (!d.usesNamespaceAwareMountExpansion() ||
+                        (mi >= 0 && d.mounts[mi].btrfsRootId == d.indexedFsNamespaces[ns])) {
+                        map[ns] = m;
+                        break;
+                    }
+                }
+        }
+    std::vector<std::shared_ptr<uint8_t[]>> allowedDirectories;
+    for (const auto &d : w.devices) allowedDirectories.push_back(policy.active() ? queryArray<uint8_t>(d->fileRecords.size()) : nullptr);
+    // Query-policy path check. An unmounted device is judged by where it was
+    // last mounted (visible if allowed through any of those mount points).
+    auto queryPathAllowed = [&](const DeviceIndex &d, uint32_t row, uint8_t mount) {
+        const bool native = nativeDosFilesystem(d.fsType);
+        const auto relative = d.getFullPath(row);
+        if (mount < d.mountPoints.size())
+            return policy.pathAllowed(d.mountedPathForMountPointIndex(mount, relative), d.mountPoints[mount], native);
+        if (!d.usesLastKnownMounts())
+            return policy.pathAllowed(d.mountedPathForMountPointIndex(mount, relative), d.primaryMountPoint, native);
+        bool exposed = false, allowed = false;
+        d.forEachPolicyMountPointForRecord(row, [&](int m) {
+            exposed = true;
+            if (!allowed)
+                allowed = policy.pathAllowed(d.policyMountedPath(m, relative), d.policyMountPoints()[m], native);
+        });
+        return exposed ? allowed
+                       : policy.pathAllowed(QString::fromStdString(relative), d.policyPrimaryMountPoint(), native);
+    };
+    auto visibleByPolicy = [&](std::size_t device, uint32_t row, uint8_t mount) {
+        auto &d = *w.devices[device];
+        if (d.isHiddenOnMount(row, mount == RecordHandle::NoMountPoint ? -1 : mount)) return false;
+        if (!policy.active()) return true;
+        auto &records = *d.fileRecords.values;
+        if (!policy.attributesAllowed(records[row].flags)) return false;
+        if (records[row].flags & (FileRecord_IsSymlink | AnchorFlag)) {
+            if (!queryPathAllowed(d, row, mount)) return false;
+        }
+        auto cur = (records[row].flags & FileRecord_IsDir) ? row : uint32_t(records[row].parentRecordIdx);
+        std::vector<uint32_t> trail;
+        bool allowed = true;
+        bool cacheable = mount == namespaceMounts[device][d.fileRecords.namespaceIndexAt(row)];
+        ParentWalkGuard guard(cur, records.size());
+        while (cur < records.size()) {
+            if (cacheable) {
+                auto cached = std::atomic_ref<uint8_t>(allowedDirectories[device][cur]).load(std::memory_order_relaxed);
+                if (cached) { allowed = cached == 2; break; }
+            }
+            trail.push_back(cur);
+            if (!(records[cur].flags & RootFlag) && !policy.attributesAllowed(records[cur].flags)) { allowed = false; break; }
+            if (!policy.excludedFolders.isEmpty() || !policy.includeSystem) {
+                if (!queryPathAllowed(d, cur, mount)) { allowed = false; break; }
+            }
+            if (records[cur].flags & RootFlag) break;
+            cur = records[cur].parentRecordIdx;
+            // A parent cycle has no valid path: never show it.
+            if (cur < records.size() && !guard.advance(cur)) { allowed = false; break; }
+        }
+        // Only the starting directory can be cached: an excluded child says
+        // nothing about the visibility of its ancestors.
+        if (cacheable && !trail.empty())
+            std::atomic_ref<uint8_t>(allowedDirectories[device][trail.front()]).store(allowed ? 2 : 1,std::memory_order_relaxed);
+        return allowed;
+    };
+    if (program) {
+        for (auto &leaf : program->leaves) {
+            if (!liveRows && leaf.kind == SearchProgram::Text && leaf.path && !leaf.regex &&
+                !leaf.options.matchWholeWord && !leaf.options.ignoreAccents && !leaf.value.empty()) {
+                for (std::size_t i = 0; i < w.devices.size(); ++i)
+                    leaf.plans.push_back(std::make_unique<PathPlan>(*w.devices[i],leaf.value,
+                        namespaceMounts[i],mounts[i],leaf.options.matchCase));
+            }
+            if (!liveRows && leaf.kind == SearchProgram::Parent) {
+                auto slash=leaf.value.rfind('/');auto base=leaf.value.substr(slash==std::string::npos?0:slash+1);
+                leaf.parents.resize(w.devices.size());
+                for(std::size_t i=0;i<w.devices.size();++i) {
+                    const auto &d=*w.devices[i];
+                    for(std::size_t mount=0;mount<mounts[i].size();++mount)
+                        if(normalizedText(mounts[i][mount],leaf.options)==leaf.value)
+                            leaf.parents[i].insert((uint64_t(NoParent)<<8)|mount);
+                    for(uint32_t row=0;row<d.fileRecords.size();++row) {
+                        if((row&1023)==0&&stopped()){out->cancelled=true;out->order_.reset();return out;}
+                        const auto &r=(*d.fileRecords.values)[row];
+                        if(!(r.flags&FileRecord_IsDir)||r.flags&InvalidFlag||d.isDeletedRecord(row)||d.isHiddenRecord(row))continue;
+                        if(!(r.flags&RootFlag)&&normalizedText(d.recordName(row),leaf.options)!=base)continue;
+                        d.forEachVisibleMountPointForRecord(row,[&](int mount){
+                            if(d.isHiddenOnMount(row,mount))return;
+                            auto path=d.mountedPathForMountPointIndex(mount,d.getFullPath(row)).toStdString();
+                            if(normalizedText(path,leaf.options)==leaf.value)leaf.parents[i].insert((uint64_t(row)<<8)|uint8_t(mount));
+                        });
+                    }
+                }
+            }
+            if (leaf.kind == SearchProgram::Content && options.searchContent)
+                leaf.contentResults = queryArray<uint8_t>(recordCount);
+        }
+    }
+    auto programMatches = [&](std::size_t device, uint32_t row, uint8_t mount, bool readContent) {
+        auto &d = *w.devices[device];
+        const auto &r = (*d.fileRecords.values)[row];
+        auto name = d.recordName(row);
+        std::string fullPath; bool resolved = false;
+        auto path = [&]() -> const std::string & {
+            if (!resolved) { fullPath = d.mountedPathForMountPointIndex(mount,d.getFullPath(row)).toStdString(); resolved = true; }
+            return fullPath;
+        };
+        auto predicate = [&](int id) -> unsigned {
+            auto &l = program->leaves[id]; bool match = false;
+            if (auto decided = SearchProgram::recordLeafMatches(l, d, row, r.flags, name))
+                return *decided ? 2 : 1;
+            switch (l.kind) {
+            case SearchProgram::True: match = true; break;
+            case SearchProgram::WholeName: case SearchProgram::StartWith: case SearchProgram::EndWith: {
+                auto subject = l.path ? std::string_view(path()) : name;
+                std::string normalized;
+                if ((l.options.ignoreAccents || l.unicode) && nonAscii(subject)) {
+                    normalized = normalizedText(subject, l.options); subject = normalized;
+                }
+                match = SearchProgram::affixMatches(l, subject);
+                break;
+            }
+            case SearchProgram::File: match = !(r.flags & FileRecord_IsDir); break;
+            case SearchProgram::Folder: match = r.flags & FileRecord_IsDir; break;
+            case SearchProgram::Size:
+                match = !(r.flags & FileRecord_IsDir) &&
+                    ((!l.size.min || r.size >= *l.size.min) && (!l.size.max || r.size <= *l.size.max)) != l.inverse;
+                break;
+            case SearchProgram::Modified: case SearchProgram::Created: {
+                auto value = l.kind == SearchProgram::Created ? qint64(r.creationTime) : d.fileRecords.modificationTimeAt(row);
+                match = value != 0 && ((!l.date.minInclusive || value >= *l.date.minInclusive) &&
+                    (!l.date.maxExclusive || value < *l.date.maxExclusive)) != l.inverse;
+                break;
+            }
+            default: break;
+            case SearchProgram::Duplicate:
+                if (!l.duplicates) return 3;
+                match = l.duplicates[w.offsets[device]+row]; break;
+            case SearchProgram::Parent: {
+                if (r.flags & RootFlag) break;
+                if(liveRows) {
+                    auto parent=r.parentRecordIdx==NoParent?std::string():d.getFullPath(r.parentRecordIdx);
+                    match=normalizedText(d.mountedPathForMountPointIndex(mount,parent).toStdString(),l.options)==l.value;
+                } else match = l.parents[device].contains((uint64_t(uint32_t(r.parentRecordIdx))<<8)|mount);
+                break;
+            }
+            case SearchProgram::Content:
+                if (!l.options.searchContent || (r.flags & (FileRecord_IsDir | FileRecord_IsSymlink)) || !d.mounted) break;
+                if (!readContent) return 3;
+                {
+                    auto &saved = l.contentResults[w.offsets[device]+row];
+                    if (!saved) saved = contentMatches(path(),l,cancellation) ? 2 : 1;
+                    return saved;
+                }
+            case SearchProgram::Text: {
+                if (!l.plans.empty()) { match = l.plans[device]->matches(row,mount); break; }
+                if(!l.basenameGlob.empty() && !l.options.ignoreAccents && !l.unicode && (!l.hasQuestion || !nonAscii(name)) &&
+                    !nameGlob(name,l.basenameGlob,l.options.matchCase))break;
+                auto subject = l.path ? std::string_view(path()) : name;
+                std::string normalized;
+                if ((l.options.ignoreAccents || l.unicode || l.options.matchWholeWord) && nonAscii(subject)) {
+                    normalized = normalizedText(subject,l.options); subject = normalized;
+                }
+                if (l.wildcard && !l.path && (!l.hasQuestion || !nonAscii(subject))) match = nameGlob(subject,l.value,l.options.matchCase);
+                else if (l.regex) match = l.wildcard ? re2::RE2::FullMatch(re2::StringPiece(subject.data(),subject.size()),*l.regex)
+                                               : re2::RE2::PartialMatch(re2::StringPiece(subject.data(),subject.size()),*l.regex);
+                else match = l.name->matches(subject);
+                break;
+            }
+            }
+            return match ? 2 : 1;
+        };
+        return bool(program->evaluate(program->root,predicate) & 2);
+    };
+    if(liveRows) {
+        return patchLiveResults(out,previous,*liveRows,[&](uint32_t key) {
+            uint32_t row;auto d=w.decode(key,row);
+            const auto device=std::find_if(w.devices.begin(),w.devices.end(),[&](const auto& v){return v.get()==d;})-w.devices.begin();
+            if(program->fastMetadata)return program->matchesMetadata(*d,row);
+            return programMatches(device,row,key>>24,false) && (!program->hasContent || programMatches(device,row,key>>24,true));
+        });
+    }
+    constexpr std::size_t Chunk = 16384;
+    struct ScanChunk {
+        std::size_t device;
+        uint32_t first, last;
+    };
+    std::vector<ScanChunk> chunks;
+    for (std::size_t i = 0; i < w.devices.size(); ++i) {
+        auto &d = *w.devices[i];
+        if (!d.isReady || !d.isSearchable())
+            continue;
+        for (std::size_t start = 0; start < d.fileRecords.size(); start += Chunk)
+            chunks.push_back({i, uint32_t(start), uint32_t(std::min(start + Chunk, d.fileRecords.size()))});
+    }
+    searchArena().execute([&] {
+        tbb::parallel_for(std::size_t(0), chunks.size(), [&](std::size_t part) {
+            auto chunk = chunks[part];
+            auto &d = *w.devices[chunk.device];
+            auto start = w.offsets[chunk.device];
+            if (program->fastMetadata && !policy.active()) {
+                for (uint32_t row = chunk.first; row < chunk.last; ++row) {
+                    if ((row & 255) == 0 && stopped()) return;
+                    auto &record = (*d.fileRecords.values)[row];
+                    if ((record.flags & InvalidFlag) || d.isDeletedRecord(row) || d.isHiddenRecord(row)) continue;
+                    matches[start+row] = program->matchesMetadata(d,row) ? 3 : 1;
+                }
+                return;
+            }
+            for (uint32_t row = chunk.first; row < chunk.last; ++row) {
+                if ((row & 255) == 0 && stopped())
+                    return;
+                auto &record = (*d.fileRecords.values)[row];
+                if ((record.flags & InvalidFlag) || d.isDeletedRecord(row) || d.isHiddenRecord(row))
+                    continue;
+                auto mount = needsPath ? namespaceMounts[chunk.device][d.fileRecords.namespaceIndexAt(row)] : RecordHandle::NoMountPoint;
+                if (needsPath) primaryMount[start + row] = mount;
+                bool accepted = visibleByPolicy(chunk.device,row,mount) && programMatches(chunk.device,row,mount,false);
+                // Content is never read in the candidate pass. Even a content:
+                // term written first cannot force reads before the other terms.
+                if (accepted && program && program->hasContent)
+                    accepted = programMatches(chunk.device,row,mount,true);
+                matches[start + row] = 1 | (accepted ? 2 : 0);
+            }
+        });
+    });
+    if (stopped()) {
+        out->cancelled = true;
+        out->order_.reset();
+        return out;
+    }
+    if (program) for (auto &leaf : program->leaves) {
+        if (leaf.kind != SearchProgram::Duplicate) continue;
+        leaf.duplicates = queryArray<uint8_t>(recordCount);
+        auto &dupeOrder = *w.orders[leaf.duplicateOrder];
+        auto same = [&](uint32_t a, uint32_t b) {
+            uint32_t ar,br; auto ad = w.decode(a,ar), bd = w.decode(b,br);
+            if (leaf.duplicateOrder == 0) return compareNames(ad->recordName(ar),bd->recordName(br)) == 0;
+            if (leaf.duplicateOrder == 1) return (*ad->fileRecords.values)[ar].size == (*bd->fileRecords.values)[br].size;
+            return ad->fileRecords.modificationTimeAt(ar) == bd->fileRecords.modificationTimeAt(br);
+        };
+        std::optional<uint32_t> previous;
+        for (std::size_t i = 0; i < dupeOrder.size(); ++i) {
+            if ((i & 1023) == 0 && stopped()) { out->cancelled = true; out->order_.reset(); return out; }
+            auto key = dupeOrder[i], global = key & RecordMask;
+            if (!(matches[global] & 2)) continue;
+            if (previous && (*previous & RecordMask) == global) continue; // mount aliases
+            if (previous && same(*previous,key)) {
+                leaf.duplicates[*previous & RecordMask] = 1; leaf.duplicates[global] = 1;
+            }
+            previous = key;
+        }
+    }
+    if (program && std::any_of(program->leaves.begin(),program->leaves.end(),[](const auto &l) { return l.kind == SearchProgram::Duplicate; })) {
+        searchArena().execute([&] {
+            tbb::parallel_for(std::size_t(0),chunks.size(),[&](std::size_t part) {
+                auto c = chunks[part];
+                for (auto row = c.first; row < c.last; ++row) {
+                    if ((row & 255) == 0 && stopped()) return;
+                    auto global = w.offsets[c.device]+row;
+                    if (!(matches[global] & 2)) continue;
+                    auto mount = needsPath ? primaryMount[global] : RecordHandle::NoMountPoint;
+                    if (!programMatches(c.device,row,mount,true)) matches[global] = 1;
+                }
+            });
+        });
+    }
+    auto accepted = [&](uint32_t key) {
+        auto global = key & RecordMask;
+        auto bits = matches[global];
+        if (!(bits & 1))
+            return false;
+        if (!needsPath || primaryMount[global] == uint8_t(key >> 24))
+            return bool(bits & 2);
+        uint32_t row = 0;
+        auto d = w.decode(key, row);
+        auto device = std::size_t(
+            std::find_if(w.devices.begin(), w.devices.end(), [&](auto &v) { return v.get() == d; }) -
+            w.devices.begin());
+        return visibleByPolicy(device,row,key >> 24) && programMatches(device,row,key >> 24,false) &&
+                (!program->hasContent || programMatches(device,row,key >> 24,true));
+    };
+    std::vector<std::size_t> counts((order.size() + Chunk - 1) / Chunk);
+    searchArena().execute([&] {
+        tbb::parallel_for(std::size_t(0), counts.size(), [&](std::size_t block) {
+            auto end = std::min(order.size(), (block + 1) * Chunk);
+            std::size_t n = 0;
+            auto orderIt=order.begin()+block*Chunk;
+            for (std::size_t i = block * Chunk; i < end; ++i,++orderIt) {
+                if ((i & 1023) == 0 && stopped())
+                    return;
+                n += accepted(*orderIt);
+            }
+            counts[block] = n;
+        });
+    });
+    if (stopped()) {
+        out->cancelled = true;
+        out->order_.reset();
+        return out;
+    }
+    std::vector<std::size_t> offsets(counts.size() + 1);
+    for (std::size_t i = 0; i < counts.size(); ++i)
+        offsets[i + 1] = offsets[i] + counts[i];
+    out->selectedSize_ = offsets.back();
+    out->selected_ = queryArray<uint32_t>(out->selectedSize_);
+    searchArena().execute([&] {
+        tbb::parallel_for(std::size_t(0), counts.size(), [&](std::size_t block) {
+            auto end = std::min(order.size(), (block + 1) * Chunk);
+            auto dest = out->selected_.get() + offsets[block];
+            auto orderIt=order.begin()+block*Chunk;
+            for (std::size_t i = block * Chunk; i < end; ++i,++orderIt) {
+                if ((i & 1023) == 0 && stopped())
+                    return;
+                auto key = *orderIt;
+                if (accepted(key))
+                    *dest++ = key;
+            }
+        });
+    });
+    if (stopped()) {
+        out->cancelled = true;
+        out->selected_.reset();
+        out->order_.reset();
+        return out;
+    }
+    if (onDemand && column == SearchResultColumn::Path) {
+        if (!sortKeysByFolder(w, out->selected_.get(), out->selectedSize_, cancellation) || stopped()) {
+            out->cancelled = true;
+            out->selected_.reset();
+            out->order_.reset();
+        }
+    } else if (onDemand) {
+        // Only columns outside the instant-sort contract sort on demand.
+        auto less = [&](uint32_t a, uint32_t b) {
+            uint32_t ar = 0, br = 0;
+            auto ad = w.decode(a, ar), bd = w.decode(b, br);
+            auto &x = (*ad->fileRecords.values)[ar];
+            auto &y = (*bd->fileRecords.values)[br];
+            if (column == SearchResultColumn::DateCreated) {
+                if (x.creationTime != y.creationTime)
+                    return x.creationTime < y.creationTime;
+            } else if (column == SearchResultColumn::Attributes) {
+                if ((x.flags & 0x1c) != (y.flags & 0x1c))
+                    return (x.flags & 0x1c) < (y.flags & 0x1c);
+            }
+            return a < b;
+        };
+        searchArena().execute([&] {
+            tbb::parallel_sort(out->selected_.get(), out->selected_.get() + out->selectedSize_, less);
+        });
+        if (stopped()) {
+            out->cancelled = true;
+            out->selected_.reset();
+            out->order_.reset();
+        }
+    }
+    // count:N keeps the first N rows in the displayed order. Descending views
+    // read the ascending array from its end, so keep that end.
+    if (program->limit && out->selected_ && out->selectedSize_ > *program->limit) {
+        if (out->descending_)
+            std::memmove(out->selected_.get(), out->selected_.get() + (out->selectedSize_ - *program->limit),
+                         *program->limit * sizeof(uint32_t));
+        out->selectedSize_ = *program->limit;
+    }
+    return out;
+}
+std::vector<IndexController::RecordHandle>
+IndexController::performTrigramSearch(const std::string &q, SearchOptions options,
+                                      SearchDiagnostics *diagnostics) {
+    options.useRegex = false;
+    auto result = searchSorted(q, options, 0, Qt::AscendingOrder);
+    std::vector<RecordHandle> out;
+    out.reserve(result->size());
+    for (std::size_t i = 0; i < result->size(); ++i)
+        out.push_back(result->at(i));
+    if (diagnostics) {
+        *diagnostics = {};
+        diagnostics->resultCount = out.size();
+        std::shared_lock lock(indexMutex_);
+        diagnostics->devicesSearched = world_->devices.size();
+        diagnostics->linearScanDevices = world_->devices.size();
+    }
+    return out;
+}
+IndexController::RegexSearchResult
+IndexController::performRegexSearchWithError(const std::string &q, SearchOptions options,
+                                             SearchDiagnostics *diagnostics) {
+    options.useRegex = true;
+    auto r = searchSorted(q, options, 0, Qt::AscendingOrder);
+    RegexSearchResult out;
+    out.errorText = r->errorText;
+    out.records.reserve(r->size());
+    for (std::size_t i = 0; i < r->size(); ++i)
+        out.records.push_back(r->at(i));
+    if (diagnostics) {
+        *diagnostics = {};
+        diagnostics->resultCount = r->size();
+    }
+    return out;
+}
+std::optional<QString> IndexController::validateRegexSearchQuery(const std::string &q,
+                                                                 SearchOptions options) const {
+    re2::RE2 regex(q, regexOptions(options));
+    return regex.ok() ? std::nullopt : std::optional<QString>(QString::fromStdString(regex.error()));
+}
+std::shared_ptr<const void> IndexController::worldSnapshot() const {
+    std::shared_lock lock(indexMutex_);
+    return world_;
+}
+std::size_t IndexController::maxSearchResultCount() const {
+    std::shared_lock lock(indexMutex_);
+    return world_->orders[0]->size();
+}
+std::vector<IndexController::RecordHandle>
+IndexController::sortSearchResults(std::vector<RecordHandle> rows, int column, Qt::SortOrder order) const {
+    SortScratch s;
+    return sortSearchResults(std::move(rows), column, order, s);
+}
+std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(std::vector<RecordHandle> rows,
+                                                                              int column, Qt::SortOrder order,
+                                                                              SortScratch &) const {
+    // Legacy diagnostic API: instant columns filter the precomputed order, not sort.
+    auto all = searchSorted("*.*", {}, column, order);
+    std::unordered_set<uint64_t> wanted;
+    wanted.reserve(rows.size());
+    for (auto &h : rows) {
+        uint64_t bits;
+        std::memcpy(&bits, &h, 8);
+        wanted.insert(bits);
+    }
+    rows.clear();
+    for (std::size_t i = 0; i < all->size(); ++i) {
+        auto h = all->at(i);
+        uint64_t bits;
+        std::memcpy(&bits, &h, 8);
+        if (wanted.contains(bits))
+            rows.push_back(h);
+    }
+    return rows;
+}
+
+bool IndexController::updateDeviceRuntimeStateByDeviceId(const QString &id, bool mounted, bool offline,
+                                                         const QStringList &points, const QString &primary,
+                                                         const std::vector<BlockDeviceMountInfo> &mounts, const QString &devNode,
+                                                         const QString &fsType, const QString &label) {
+    std::vector<std::shared_ptr<Staging>> stages;
+    std::shared_ptr<const DeviceIndex> old;
+    {
+        std::shared_lock lock(indexMutex_);
+        for (auto &[request, s] : staging_)
+            if (s->device->deviceId == id)
+                stages.push_back(s);
+        for (auto &d : world_->devices)
+            if (d->deviceId == id)
+                old = d;
+    }
+    for (auto &s : stages) {
+        std::lock_guard lock(s->mutex);
+        s->device->mounted = mounted;
+        s->device->showOfflineResults = offline;
+        s->device->mountPoints = points;
+        s->device->primaryMountPoint = primary;
+        s->device->mounts = mounts;
+        s->device->rememberMountGeometry();
+        if (!devNode.isEmpty()) { s->device->devNode = devNode; s->device->fsType = fsType; s->device->label = label; }
+    }
+    if (!old)
+        return !stages.empty();
+    if ((devNode.isEmpty() || (old->devNode == devNode && old->fsType == fsType && old->label == label)) &&
+        old->mounted == mounted && old->showOfflineResults == offline && old->mountPoints == points &&
+        old->primaryMountPoint == primary &&
+        std::equal(old->mounts.begin(), old->mounts.end(), mounts.begin(), mounts.end(),
+                   [](const auto &a, const auto &b) {
+                       return a.mountPoint == b.mountPoint && a.fsType == b.fsType && a.root == b.root &&
+                              a.subvolPath == b.subvolPath && a.btrfsRootId == b.btrfsRootId;
+                   }))
+        return true;
+    auto d = std::make_shared<DeviceIndex>(*old);
+    d->mounted = mounted;
+    d->showOfflineResults = offline;
+    d->mountPoints = points;
+    d->primaryMountPoint = primary;
+    d->mounts = mounts;
+    d->rememberMountGeometry();
+    if (!devNode.isEmpty()) { d->devNode = devNode; d->fsType = fsType; d->label = label; }
+    return publishDevice(d, old, true);
+}
+bool IndexController::editDeviceMetadata(MetadataEdit edit) {
+    {
+        std::shared_lock lock(indexMutex_);
+        if (std::none_of(world_->devices.begin(), world_->devices.end(),
+                         [&](const auto &d) { return d->deviceId == edit.deviceId; }))
+            return false;
+    }
+    {
+        std::lock_guard lock(metadataEditMutex_);
+        pendingMetadataEdits_.push_back(std::move(edit));
+    }
+    // Free: apply now, as before. Busy (a scan finalization, world rebuild or
+    // live-update replay): the holder applies the queued edit, in order, just
+    // before it releases the lock, so the GUI thread never waits for it.
+    if (publicationMutex_.try_lock())
+        releasePublication(false);
+    return true;
+}
+std::size_t IndexController::applyPendingMetadataEditsLocked() {
+    std::vector<MetadataEdit> edits;
+    {
+        std::lock_guard lock(metadataEditMutex_);
+        edits.swap(pendingMetadataEdits_);
+    }
+    if (edits.empty())
+        return 0;
+    std::unique_lock lock(indexMutex_);
+    auto w = std::make_shared<SearchWorld>(*world_);
+    std::vector<std::shared_ptr<DeviceIndex>> copies(w->devices.size());
+    for (const auto &edit : edits)
+        for (std::size_t i = 0; i < w->devices.size(); ++i) {
+            if (w->devices[i]->deviceId != edit.deviceId)
+                continue;
+            if (!copies[i])
+                w->devices[i] = copies[i] = std::make_shared<DeviceIndex>(*w->devices[i]);
+            auto &d = *copies[i];
+            d.staleReasons = IndexStaleReason((quint32(d.staleReasons) & ~edit.clearReasons) | edit.setReasons);
+            if (edit.lastUpdatedTime)
+                d.lastUpdatedTime = *edit.lastUpdatedTime;
+        }
+    if (std::any_of(copies.begin(), copies.end(), [](const auto &copy) { return copy != nullptr; }))
+        world_ = std::move(w);
+    return edits.size();
+}
+void IndexController::releasePublication(bool notifyDeferred) {
+    bool applied = false;
+    for (;;) {
+        applied = applyPendingMetadataEditsLocked() > 0 || applied;
+        publicationMutex_.unlock();
+        // An edit queued after the drain above, while its sender's try_lock
+        // still failed, is picked up here (or by whoever holds the lock now).
+        {
+            std::lock_guard lock(metadataEditMutex_);
+            if (pendingMetadataEdits_.empty())
+                break;
+        }
+        if (!publicationMutex_.try_lock())
+            break;
+    }
+    if (applied && notifyDeferred)
+        Q_EMIT deferredMetadataApplied();
+}
+bool IndexController::setStaleReasonsByDeviceId(const QString &id, IndexStaleReason reasons) {
+    return editDeviceMetadata({id, quint32(reasons), ~quint32(0), std::nullopt});
+}
+bool IndexController::addStaleReasonByDeviceId(const QString &id, IndexStaleReason reason) {
+    return editDeviceMetadata({id, quint32(reason), 0, std::nullopt});
+}
+bool IndexController::clearStaleReasonByDeviceId(const QString &id, IndexStaleReason reason) {
+    return editDeviceMetadata({id, 0, quint32(reason), std::nullopt});
+}
+bool IndexController::markStaleByDeviceId(const QString &id, bool stale) {
+    return stale ? addStaleReasonByDeviceId(id, IndexStaleReason::LiveUpdateFailure)
+                 : setStaleReasonsByDeviceId(id, IndexStaleReason::None);
+}
+bool IndexController::markUpdatedByDeviceId(const QString &id, qint64 time) {
+    return editDeviceMetadata({id, 0, 0, time ? time : QDateTime::currentSecsSinceEpoch()});
+}
+IndexController::SearchResultPtr IndexController::refreshResultMetadata(const SearchResultPtr& previous) const {
+    if(!previous||!previous->world_)return previous;
+    std::shared_lock lock(indexMutex_);
+    if(previous->world_->devices.size()!=world_->devices.size()||previous->world_->offsets!=world_->offsets||
+       !(previous->world_->policy==world_->policy))return {};
+    for(size_t i=0;i<world_->devices.size();++i)
+        if(previous->world_->devices[i]->indexId!=world_->devices[i]->indexId||previous->world_->devices[i]->generation!=world_->devices[i]->generation||
+           !samePolicyVisibility(*previous->world_->devices[i], *world_->devices[i]))return {};
+    // A count:N result is a prefix of the full match set; re-sorting it alone
+    // could keep rows the full search would no longer place in the first N.
+    if(previous->limited_)return {};
+    auto result=std::make_shared<SearchResultSet>(*previous);result->world_=world_;
+    const auto column=result->column_;
+    const bool numeric=column==SearchResultColumn::Size||column==SearchResultColumn::DateModified||column==SearchResultColumn::DateCreated||column==SearchResultColumn::Attributes;
+    if(!numeric)return result;
+    const int orderIndex=column==SearchResultColumn::Size?1:column==SearchResultColumn::DateModified?2:0;
+    if(!result->selected_){result->order_=world_->orders[orderIndex];return result;}
+    if((orderIndex==1||orderIndex==2)&&previous->world_->orders[orderIndex]==world_->orders[orderIndex])return result;
+    auto value=[&](const SearchWorld& world,uint32_t key){uint32_t row;const auto* d=world.decode(key,row);const auto& c=(*d->fileRecords.values)[row];
+        return column==SearchResultColumn::Size?c.size:column==SearchResultColumn::DateModified?d->fileRecords.modificationTimeAt(row):column==SearchResultColumn::DateCreated?quint64(c.creationTime):quint64(c.flags&0x1c);};
+    bool changed=false;
+    for(size_t i=0;i<result->selectedSize_;++i)if(value(*previous->world_,previous->selected_[i])!=value(*world_,previous->selected_[i])){changed=true;break;}
+    if(changed){
+        std::vector<uint32_t> keys(previous->selected_.get(),previous->selected_.get()+previous->selectedSize_);
+        tbb::parallel_sort(keys.begin(),keys.end(),[&](auto a,auto b){auto x=value(*world_,a),y=value(*world_,b);if(x!=y)return x<y;
+            if(column==SearchResultColumn::DateCreated||column==SearchResultColumn::Attributes)return a<b;
+            return std::pair(a&RecordMask,a>>24)<std::pair(b&RecordMask,b>>24);});
+        result->selected_=queryArray<uint32_t>(keys.size());std::copy(keys.begin(),keys.end(),result->selected_.get());
+    }
+    return result;
+}
+bool IndexController::hasStaleIndexes() const { return !staleDeviceIds().empty(); }
+QStringList IndexController::staleDeviceIds() const {
+    std::shared_lock lock(indexMutex_);
+    QStringList out;
+    for (auto &d : world_->devices)
+        if (hasAnyIndexStaleReason(d->staleReasons))
+            out.push_back(d->deviceId);
+    return out;
+}
+std::optional<IndexController::CoreSnapshot>
+IndexController::coreSnapshotForDeviceId(const QString &id) const {
+    std::shared_lock lock(indexMutex_);
+    for (auto &d : world_->devices)
+        if (d->deviceId == id) {
+            CoreSnapshot s;
+            static_cast<DeviceIndex &>(s) = *d;
+            return s;
+        }
+    return {};
+}
+bool IndexController::addDeviceFromCoreSnapshot(CoreSnapshot snapshot) {
+    std::vector<CoreSnapshot> batch;
+    batch.push_back(std::move(snapshot));
+    return addDevicesFromCoreSnapshots(std::move(batch));
+}
+bool IndexController::addDevicesFromCoreSnapshots(std::vector<CoreSnapshot> snapshots) {
+    // Validate the whole batch before publishing anything. A late disk cache
+    // cannot overwrite a ready scan or duplicate an existing device identity.
+    // The expensive per-device preparation and the world merge run before
+    // publicationMutex_ is taken, so the GUI thread is never held behind a
+    // cache load; the lock only covers re-validation and the pointer swap.
+    std::vector<std::shared_ptr<const DeviceIndex>> current;
+    {
+        std::shared_lock lock(indexMutex_);
+        current = world_->devices;
+    }
+    auto exists = [](const std::vector<std::shared_ptr<const DeviceIndex>> &devices, const QString &id) {
+        return std::any_of(devices.begin(), devices.end(), [&](const auto &d) { return d->deviceId == id; });
+    };
+    std::erase_if(snapshots, [&](auto &s) { return exists(current, s.deviceId); });
+    if (snapshots.empty())
+        return false;
+    std::unordered_set<QString> ids;
+    for (auto &snapshot : snapshots)
+        if (snapshot.deviceId.isEmpty() || snapshot.sizeOrder.size() != snapshot.fileRecords.size() ||
+            snapshot.modifiedOrder.size() != snapshot.fileRecords.size() ||
+            !ids.insert(snapshot.deviceId).second)
+            return false;
+    auto release = [&] {
+        std::unique_lock lock(indexMutex_);
+        for (const auto &id : ids)
+            loadingIndexIds_.erase(id);
+    };
+    std::vector<std::shared_ptr<const DeviceIndex>> prepared;
+    const IndexPolicy policy = currentIndexPolicy();
+    for (auto &snapshot : snapshots) {
+        std::shared_ptr<Staging> pending;
+        {
+            std::unique_lock lock(indexMutex_);
+            for (auto &[request, s] : staging_)
+                if (s->device->deviceId == snapshot.deviceId) {
+                    pending = s;
+                    break;
+                }
+            if (!pending) {
+                if (nextIndexId_ > RecordHandle::MaxIndexId) {
+                    lock.unlock();
+                    release();
+                    return false;
+                }
+                snapshot.indexId = nextIndexId_++;
+                snapshot.generation = 0;
+                // A scan starting before this publishes reuses the identity.
+                loadingIndexIds_[snapshot.deviceId] = {snapshot.indexId, snapshot.generation};
+            }
+        }
+        if (pending) {
+            std::lock_guard stageLock(pending->mutex);
+            std::unique_lock indexLock(indexMutex_);
+            snapshot.indexId = pending->device->indexId;
+            snapshot.generation = pending->device->generation;
+            pending->device->generation = snapshot.generation + 1;
+        }
+        if (snapshot.lastKnownMountPoints.isEmpty())
+            snapshot.rememberMountGeometry();
+        snapshot.moveMountGeometryToLastKnownIfOffline();
+        auto d = std::make_shared<DeviceIndex>(std::move(snapshot));
+        updatePolicyVisibility(*d, policy);
+        buildLiveLookups(*d);
+        d->isReady = true;
+        d->staleReasons |= IndexStaleReason::LoadedFromDiskNeedsRefresh;
+        prepared.push_back(std::move(d));
+    }
+    auto merged = current;
+    merged.insert(merged.end(), prepared.begin(), prepared.end());
+    auto w = buildWorld(merged, policy);
+    {
+        PublicationLock publication(*this);
+        std::vector<std::shared_ptr<const DeviceIndex>> now;
+        IndexPolicy nowPolicy;
+        {
+            std::shared_lock lock(indexMutex_);
+            now = world_->devices;
+            nowPolicy = indexPolicy_;
+        }
+        if (now != current || !(nowPolicy == policy)) {
+            // The world changed while preparing: rebuild against it.
+            std::erase_if(prepared, [&](const auto &d) { return exists(now, d->deviceId); });
+            if (prepared.empty()) {
+                release();
+                return false;
+            }
+            if (!(nowPolicy == policy))
+                for (auto &device : prepared) {
+                    auto next = std::make_shared<DeviceIndex>(*device);
+                    updatePolicyVisibility(*next, nowPolicy);
+                    device = std::move(next);
+                }
+            merged = now;
+            merged.insert(merged.end(), prepared.begin(), prepared.end());
+            w = buildWorld(std::move(merged), nowPolicy);
+        }
+        std::unique_lock lock(indexMutex_);
+        world_ = std::move(w);
+        for (const auto &id : ids)
+            loadingIndexIds_.erase(id);
+    }
+#if defined(__GLIBC__)
+    ::malloc_trim(0);
 #endif
-
-    scratch.sortedResults.resize(results.size());
-
-    for (std::size_t i = 0; i < resultsOrder.size(); ++i) {
-        scratch.sortedResults[i] = std::move(results[resultsOrder[i]]);
-    }
-
-    results.swap(scratch.sortedResults);
-
-    // After the swap, scratch.sortedResults owns the old unsorted result buffer.
-    // Release it so we keep the fast linear gather path without retaining a
-    // second full RecordHandle vector between sorts.
-    std::vector<RecordHandle>{}.swap(scratch.sortedResults);
-
-    // Numeric sort keys are only needed while sorting by size/date. Release them
-    // after the sorted order has been applied so sorting by date does not retain
-    // another full-result-sized scratch buffer.
-    std::vector<quint64>{}.swap(scratch.numericKeys);
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "sortSearchResults"
-              << " results=" << results.size()
-              << " column=" << column
-              << " setupOrderMs=" << setupOrderMs
-              << " keyBuildMs=" << keyBuildMs
-              << " sortOnlyMs=" << sortOnlyMs
-              << " applyOrderMs=" << elapsedMsSince(applyStart)
-              << " totalMs=" << elapsedMsSince(sortStart)
-              << "\n";
-#endif
-
-    return results;
+    return true;
 }
 
-void IndexController::resolveParentPointersByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: resolveParentPointersByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
+std::vector<IndexSummary> IndexController::indexSummaries() const {
+    std::shared_ptr<const SearchWorld> w;
+    SavedIndexInfoProvider provider;
+    {
+        std::shared_lock lock(indexMutex_);
+        w = world_;
+        provider = savedIndexInfoProvider_;
     }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: resolveParentPointersByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
+    std::vector<IndexSummary> out;
+    for (auto &d : w->devices) {
+        IndexSummary s;
+        s.indexId = d->indexId;
+        s.deviceId = d->deviceId;
+        s.devNode = d->devNode;
+        s.fsType = d->fsType;
+        s.label = d->label;
+        s.displayName = d->label.isEmpty() ? d->deviceId : d->label;
+        s.mountPoints = d->mountPoints;
+        s.primaryMountPoint = d->primaryMountPoint;
+        s.recordCount = d->fileRecords.size();
+        s.ready = d->isReady;
+        s.mounted = d->mounted;
+        s.searchable = d->isSearchable();
+        s.showOfflineResults = d->showOfflineResults;
+        s.lastIndexedTime = d->lastIndexedTime;
+        s.lastUpdatedTime = d->lastUpdatedTime;
+        s.staleReasons = d->staleReasons;
+        s.stale = hasAnyIndexStaleReason(s.staleReasons);
+        for (auto bits : d->deletedRecordBits)
+            s.deletedRecordCount += std::popcount(bits);
+        if (provider) {
+            auto info = provider(d->deviceId);
+            s.savedIndexAvailable = info.available;
+            s.savedIndexSizeBytes = info.sizeBytes;
+            s.savedIndexModifiedAt = info.modifiedAt;
+        }
+        out.push_back(std::move(s));
     }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.resolveParentPointers();
+    return out;
+}
+QString IndexController::memoryStatsText() const {
+    std::shared_lock lock(indexMutex_);
+    quint64 records = 0, names = 0, orders = 0;
+    for (auto &d : world_->devices) {
+        records += d->fileRecords.capacity() * sizeof(CompactRecord) +
+                   d->fileRecords.wideValues.capacity() * sizeof(WideRecordValues);
+        names += d->stringPool.capacity();
+        orders += (d->sizeOrder.capacity() + d->modifiedOrder.capacity()) * 4;
+    }
+    for (auto &o : world_->orders)
+        orders += o->capacity() * 4;
+    return QStringLiteral("Compact record bytes: %1\nName pool bytes: %2\nPersisted + merged order bytes: "
+                          "%3\nAccounted bytes: %4\nNo gram/extension/lowercase/inode/child indexes.\n")
+        .arg(records)
+        .arg(names)
+        .arg(orders)
+        .arg(records + names + orders);
 }
 
-void IndexController::buildLowercaseStringPoolByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: buildLowercaseStringPoolByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: buildLowercaseStringPoolByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.buildLowercaseStringPool();
-}
-
-void IndexController::sortByNameAscendingParallelByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: sortByNameAscendingParallelByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: sortByNameAscendingParallelByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.sortByNameAscendingParallel();
-}
-
-void IndexController::buildTrigramIndexParallelByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: buildTrigramIndexParallelByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: buildTrigramIndexParallelByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.buildTrigramIndexParallel();
-}
-
-void IndexController::buildBigramIndexParallelByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: buildBigramIndexParallelByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: buildBigramIndexParallelByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.buildBigramIndexParallel();
-}
-
-void IndexController::buildExtensionIndexByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: buildExtensionIndexByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: buildExtensionIndexByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.buildExtensionIndex();
-}
+#include "IndexLiveUpdates.inc"

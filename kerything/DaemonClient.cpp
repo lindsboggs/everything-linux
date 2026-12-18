@@ -1,40 +1,68 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #include "DaemonClient.h"
 
 #include <QDataStream>
+#include <QCoreApplication>
+#include "AppIdentity.h"
+#include <unistd.h>
 #include <iostream>
 
-#include "AppController.h"
 #include "FileRecord.h"
 
 DaemonClient::DaemonClient(AppController* controller, QObject* parent)
     : QObject(parent),
       controller_(controller)
 {
-    connect(&socket_, &QLocalSocket::connected, this, &DaemonClient::onConnected);
-    connect(&socket_, &QLocalSocket::disconnected, this, &DaemonClient::onDisconnected);
-    connect(&socket_, &QLocalSocket::readyRead, this, &DaemonClient::onReadyRead);
-    connect(&socket_, &QLocalSocket::errorOccurred, this, &DaemonClient::onError);
+    socket_ = new QLocalSocket(this);
 
-    reconnectTimer_.setSingleShot(true);
-    connect(&reconnectTimer_, &QTimer::timeout,
-            this, &DaemonClient::tryConnect);
+    // The GUI owns the rendezvous. The root helper never listens.
+    rendezvous_.setSocketOptions(QLocalServer::AbstractNamespaceOption);
+    connect(&rendezvous_, &QLocalServer::newConnection, this, [this] {
+        while (auto *incoming = rendezvous_.nextPendingConnection()) {
+            // The exact QProcess PID plus kernel uid=0 identifies our pkexec
+            // child. A user cannot read a root process's /proc/PID/exe.
+            if (!AppIdentity::peerMatches(incoming->socketDescriptor(), 0, helper_.processId(),
+                                          nullptr)) {
+                incoming->abort(); incoming->deleteLater(); continue;
+            }
+            delete socket_;
+            socket_ = incoming;
+            socket_->setParent(this);
+            connect(socket_, &QLocalSocket::disconnected, this, &DaemonClient::onDisconnected);
+            connect(socket_, &QLocalSocket::readyRead, this, &DaemonClient::onReadyRead);
+            connect(socket_, &QLocalSocket::errorOccurred, this, &DaemonClient::onError);
+            rendezvous_.close();
+            onConnected();
+            if (socket_->bytesAvailable()) onReadyRead();
+        }
+    });
+    if (!rendezvous_.listen(AppIdentity::socketName(QCoreApplication::applicationPid()))) {
+        std::cerr << "Everything: cannot create private daemon rendezvous\n";
+        return;
+    }
+    connect(&helper_, &QProcess::finished, this, [](int code, QProcess::ExitStatus) {
+        if (code) std::cerr << "Everything metadata reader exited with status " << code << "\n";
+    });
+    helper_.setProcessChannelMode(QProcess::ForwardedChannels);
+    helper_.start("/usr/bin/pkexec", {"--disable-internal-agent",
+        "/usr/lib/everything/everything-daemon", QString::number(QCoreApplication::applicationPid())});
 
-    tryConnect();
 }
 
 DaemonClient::~DaemonClient() {
     shuttingDown_ = true;
-    reconnectTimer_.stop();
+    rendezvous_.close();
     connected_ = false;
     ready_ = false;
 
-    if (socket_.state() != QLocalSocket::UnconnectedState) {
-        socket_.disconnectFromServer();
-        socket_.abort();
+    if (socket_->state() != QLocalSocket::UnconnectedState) {
+        socket_->disconnectFromServer();
+        socket_->abort();
     }
+    helper_.waitForFinished(2000);
 }
 
 [[nodiscard]] bool DaemonClient::isConnected() const noexcept
@@ -71,14 +99,18 @@ bool DaemonClient::sendRequest(Protocol::MessageType type, const QByteArray& pay
     req.requestId = requestId;
     req.bytes = Protocol::packMessage(type, requestId, payload);;
 
-    pendingRequests_.insert(requestId, QStringLiteral("pending"));
+    // Track only requests the daemon answers with this request id. A
+    // fire-and-forget subscription update has no reply that would remove it.
+    if (type != Protocol::MessageType::SetLiveUpdateDevices) {
+        pendingRequests_.insert(requestId, QStringLiteral("pending"));
+    }
 
     if (!connected_ || !ready_) {
         outgoingQueue_.enqueue(std::move(req));
         return true;
     }
 
-    const qint64 written = socket_.write(req.bytes);
+    const qint64 written = socket_->write(req.bytes);
     if (written != req.bytes.size()) {
         outgoingQueue_.enqueue(std::move(req));
         return false;
@@ -117,7 +149,7 @@ bool DaemonClient::cancelRequest(quint32 requestId)
         return true;
     }
 
-    return socket_.write(bytes) == bytes.size();
+    return socket_->write(bytes) == bytes.size();
 }
 
 bool DaemonClient::setLiveUpdateDevices(const QStringList& deviceIds)
@@ -130,23 +162,6 @@ bool DaemonClient::setLiveUpdateDevices(const QStringList& deviceIds)
         Protocol::MessageType::SetLiveUpdateDevices,
         Protocol::makeSetLiveUpdateDevicesPayload(normalized)
     );
-}
-
-void DaemonClient::tryConnect()
-{
-    if (shuttingDown_) {
-        return;
-    }
-
-    if (connected_) {
-        return;
-    }
-
-    if (socket_.state() != QLocalSocket::UnconnectedState) {
-        socket_.abort();
-    }
-
-    socket_.connectToServer(Protocol::ServerName);
 }
 
 void DaemonClient::onConnected()
@@ -169,7 +184,7 @@ void DaemonClient::onDisconnected()
     }
 
     resetConnectionState();
-    scheduleReconnect();
+    // No socket activation or background reconnection.
 }
 
 void DaemonClient::onReadyRead()
@@ -178,11 +193,26 @@ void DaemonClient::onReadyRead()
         return;
     }
 
-    framer_.append(socket_.readAll());
+    framer_.append(socket_->readAll());
 
     Protocol::MessageFrame frame;
-    while (framer_.tryTake(frame)) {
+    for (;;) {
+        const auto result = framer_.take(frame);
+        if (result == SocketFramer::TakeResult::NeedMoreData) {
+            return;
+        }
+        if (result == SocketFramer::TakeResult::Malformed) {
+            // Bad magic, another protocol version or an oversized frame can
+            // never complete; waiting would stall the connection forever.
+            std::cerr << "Malformed daemon frame header (bad magic, protocol version or size); disconnecting\n";
+            resetConnectionState();
+            socket_->abort();
+            return;
+        }
         handleMessage(frame.header, frame.payload);
+        if (shuttingDown_) {
+            return;
+        }
     }
 }
 
@@ -193,18 +223,17 @@ void DaemonClient::onError(QLocalSocket::LocalSocketError)
     }
 
     // Connection failures and runtime disconnects both funnel through here.
-    // Don't spam the log if the daemon simply isn't up yet; just retry.
+    // Startup errors are reported by QProcess; a lost helper is not restarted.
     if (!connected_) {
-        scheduleReconnect();
+        // No socket activation or background reconnection.
         return;
     }
 
     std::cerr << "Daemon socket error: "
-              << socket_.errorString().toStdString()
+              << socket_->errorString().toStdString()
               << "\n";
 
     resetConnectionState();
-    scheduleReconnect();
 }
 
 void DaemonClient::flushOutgoingQueue()
@@ -216,16 +245,16 @@ void DaemonClient::flushOutgoingQueue()
     while (!outgoingQueue_.isEmpty()) {
         const PendingRequest req = outgoingQueue_.head();
 
-        const qint64 written = socket_.write(req.bytes);
+        const qint64 written = socket_->write(req.bytes);
         if (written != req.bytes.size()) {
-            socket_.flush();
+            socket_->flush();
             return;
         }
 
         outgoingQueue_.dequeue();
     }
 
-    socket_.flush();
+    socket_->flush();
 }
 
 void DaemonClient::resetConnectionState()
@@ -266,21 +295,6 @@ void DaemonClient::setReadyState(bool ready)
     if (ready_) {
         Q_EMIT daemonReady();
         flushOutgoingQueue();
-    }
-}
-
-void DaemonClient::scheduleReconnect()
-{
-    if (shuttingDown_) {
-        return;
-    }
-
-    if (connected_) {
-        return;
-    }
-
-    if (!reconnectTimer_.isActive()) {
-        reconnectTimer_.start(1000);
     }
 }
 
@@ -360,7 +374,7 @@ void DaemonClient::handleReadyMessage(const Protocol::MessageHeader&, const QByt
 
     if (in.status() != QDataStream::Ok) {
         std::cerr << "Malformed READY payload\n";
-        socket_.disconnectFromServer();
+        socket_->disconnectFromServer();
         return;
     }
 
@@ -380,8 +394,8 @@ void DaemonClient::handleReadyMessage(const Protocol::MessageHeader&, const QByt
                   << "\n";
 
         resetConnectionState();
-        socket_.disconnectFromServer();
-        socket_.abort();
+        socket_->disconnectFromServer();
+        socket_->abort();
         return;
     }
 
@@ -521,6 +535,7 @@ void DaemonClient::handleScanIndexResultFileRecordChunk(
            >> rec.parentRecordIdx
            >> rec.size
            >> rec.modificationTime
+           >> rec.creationTime
            >> rec.nameOffset
            >> rec.nameLen
            >> rec.flags;
@@ -697,6 +712,7 @@ void DaemonClient::handleKnownDevices(const Protocol::MessageHeader& header, con
               << " count=" << blockDevices->size() << "\n";
 #endif
 
+    pendingRequests_.remove(header.requestId);
     Q_EMIT knownDevices(header.requestId, *blockDevices);
 }
 
@@ -782,6 +798,9 @@ void DaemonClient::handleErrorMessage(const Protocol::MessageHeader& header, con
 
     std::cerr << "Server error requestId=" << header.requestId
               << ": " << errorText.toStdString() << "\n";
+
+    // An error is the final reply for whichever request carried this id.
+    pendingRequests_.remove(header.requestId);
 
     Q_EMIT scanFailed(header.requestId, errorText);
 }

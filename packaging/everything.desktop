@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Everything
+Comment=Fast filename search across your drives
+Exec=everything
+Icon=everything
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=search;files;find;everything;
+StartupNotify=true

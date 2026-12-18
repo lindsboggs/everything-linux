@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #ifndef KERYTHING_APPCONTROLLER_H
 #define KERYTHING_APPCONTROLLER_H
@@ -11,12 +12,15 @@
 #include <QSet>
 #include <QTimer>
 #include <QFutureWatcher>
+#include <QThreadPool>
 
 #include "DaemonClient.h"
+#include "FileOperations.h"
 #include "DevicePreferenceChange.h"
 #include "IndexController.h"
 #include "IndexPersistenceManager.h"
 #include "IndexSummary.h"
+#include "OverflowRescanBackoff.h"
 #include "Preferences.h"
 #include "PreferencesDialogPage.h"
 
@@ -26,7 +30,6 @@ class PreferencesDialog;
 class SingleInstanceServer;
 class QAction;
 class QMenu;
-class QSystemTrayIcon;
 class QDialog;
 class QLabel;
 class QPushButton;
@@ -37,14 +40,24 @@ class AppController final : public QObject {
 public:
     explicit AppController(QApplication& app, QObject* parent = nullptr);
 
-    bool start();
-    void openNewWindow(MainWindow* sourceWindow = nullptr);
+    ~AppController() override;
+    // initialSearchQuery (from -s/--path) is sent to an already-running
+    // instance, or applied to this instance's first window.
+    bool start(const QString& initialSearchQuery = {});
+    [[nodiscard]] bool hasPendingIndexWork() const {
+        return !activeScanDeviceIds_.empty() || !queuedScanDeviceIds_.empty() ||
+            !loadingIndexDeviceIds_.empty() || !savingIndexDeviceIds_.empty();
+    }
+    MainWindow* openNewWindow(MainWindow* sourceWindow = nullptr);
     void openWindowForLaunchRequest();
+    // Opens a new window (default options, like a fresh launch) searching for query.
+    MainWindow* openWindowWithSearch(const QString& query);
     void presentExistingWindow();
     void showPreferencesDialog(PreferencesDialogPage initialPage = PreferencesDialogPage::Devices);
     void refreshIndexes();
     void refreshStaleIndexes();
     void refreshIndex(const QString& deviceId);
+    void performFileOperations(std::vector<FileOperationRequest> requests);
     void forgetIndex(const QString& deviceId);
     void deleteSavedIndex(const QString& deviceId);
     void requestRefreshAllWindows();
@@ -56,9 +69,11 @@ public:
     void addSearchFilter(const SearchFilterPreference& filter);
     [[nodiscard]] bool autoRefreshResultsForLiveUpdates() const;
     void setAutoRefreshResultsForLiveUpdates(bool enabled);
-    [[nodiscard]] bool closeToTrayAvailable() const;
-    void maybeShowCloseToTrayNoticeForClosingWindow(MainWindow* closingWindow);
-    void quitApplication();
+    // True when this was the last window: the app quits and the quit already
+    // saved closingWindow's preferences.
+    bool closeSearchWindow(MainWindow* closingWindow);
+    // lastWindow (closing the last window) is saved last, so its state wins.
+    void quitApplication(MainWindow* lastWindow = nullptr);
     void finishQuitApplication();
     void showSavingBeforeQuitDialog();
     void updateSavingBeforeQuitDialog();
@@ -70,7 +85,6 @@ public:
     [[nodiscard]] bool showInFileManagerOnPathDoubleClick() const;
     [[nodiscard]] bool showHighlightedSearchTerms() const;
     [[nodiscard]] bool showFiltersDropdown() const;
-    [[nodiscard]] bool showPreviewPane() const;
     [[nodiscard]] bool carryFilterToNewWindows() const;
     [[nodiscard]] bool carrySearchOptionsToNewWindows() const;
     [[nodiscard]] bool carrySearchTextToNewWindows() const;
@@ -80,36 +94,29 @@ public:
     [[nodiscard]] bool hasStaleIndexes() const;
     [[nodiscard]] std::vector<IndexSummary> refreshableIndexSummaries() const;
     void setShowFiltersDropdown(bool enabled);
-    void setShowPreviewPane(bool enabled);
+    // Search > Show Hidden/System Files: saves the two policy flags (other exclusions
+    // are kept) and applies them view-only to every window; no rescan.
+    void setIndexVisibility(bool includeHidden, bool includeSystem);
     IndexController* indexController() const noexcept;
 
 Q_SIGNALS:
+    void fileOperationsFinished(int completed, const QStringList& errors);
     void searchFiltersChanged();
     void indexesChanged();
     void autoRefreshResultsForLiveUpdatesChanged(bool enabled);
     void showFiltersDropdownChanged(bool enabled);
-    void showPreviewPaneChanged(bool enabled);
 
 private Q_SLOTS:
     void onPrimaryRequestedOpenWindow();
+    void onPrimaryRequestedOpenWindowWithSearch(const QString& query);
     void onPrimaryRequestedCommand(const QString& command);
 
 private:
     void cleanupWindows();
+    void applyIndexPolicy(const IndexPolicy& policy);
     void trimSortScratchAllWindows();
     void updateOpenPreferencesDialog();
-    void setupTrayIcon();
-    void updateTrayIcon();
-    void showCloseToTrayMessageOnce();
-    void hideAllWindowsToTray();
-    bool restoreTrayHiddenWindows(bool activateRestoredWindow = true);
-    void raisePreferencesDialogSoon();
-    void updateTrayActions();
-    void cleanupTrayHiddenWindows();
     void maybeQuitAfterLastWindowClosed();
-    [[nodiscard]] int trayHiddenWindowCount() const;
-    [[nodiscard]] bool hasTrayHiddenWindows() const;
-    [[nodiscard]] bool hasOtherVisibleWindows(const MainWindow* closingWindow) const;
     bool requestKnownDevices(quint32* requestIdOut = nullptr);
     void handleKnownDevicesUpdated(quint32 requestId, const std::vector<BlockDevice>& blockDevices);
     [[nodiscard]] std::vector<BlockDevice> devicesNeedingScanAfterKnownDeviceUpdate(
@@ -143,6 +150,27 @@ private:
     [[nodiscard]] bool liveUpdatesEnabledForDevice(const QString& deviceId) const;
     bool requestScanForDeviceId(const QString& deviceId);
     void syncLiveUpdateDevices();
+    void applyPendingLiveOperations();
+    void queueLiveOperations(const QString& deviceId, const std::vector<LiveUpdateOperation>& operations);
+    [[nodiscard]] bool liveOperationsWaitForScan(const QString& deviceId) const;
+    void queueDeviceRuntimeState(
+        const QString& deviceId,
+        bool mounted,
+        bool showOfflineResults,
+        const QStringList& mountPoints = {},
+        const QString& primaryMountPoint = {},
+        const std::vector<BlockDeviceMountInfo>& mounts = {},
+        const QString& devNode = {},
+        const QString& fsType = {},
+        const QString& label = {}
+    );
+    static constexpr std::size_t MaxPendingLiveOperationsPerDevice = 200000;
+    QHash<QString, std::vector<LiveUpdateOperation>> pendingLiveOperations_;
+    // Devices with pending operations, in arrival order.
+    QStringList pendingLiveOperationOrder_;
+    int pendingRuntimeStateUpdates_ = 0;
+    bool runtimeStateChanged_ = false;
+    bool applyingLiveOperations_ = false;
     void loadSavedIndexes();
     void startAsyncIndexLoad(const QString& deviceId);
     void onAsyncIndexLoadFinished();
@@ -150,7 +178,6 @@ private:
     void startAsyncIndexSave(const QString& deviceId, IndexController::CoreSnapshot snapshot);
     void onAsyncIndexSaveFinished();
     void markIndexDirtyForDevice(const QString& deviceId);
-    void scheduleDirtyIndexSave();
     void saveDirtyIndexesNow();
 
     struct IndexSaveResult {
@@ -159,6 +186,7 @@ private:
         QString errorText;
         qsizetype recordCount = 0;
         qsizetype stringPoolBytes = 0;
+        quint64 contentRevision = 0;
     };
 
     struct IndexLoadResult {
@@ -168,6 +196,9 @@ private:
         std::optional<IndexController::CoreSnapshot> snapshot;
     };
 
+    std::vector<IndexController::CoreSnapshot> pendingIndexLoads_;
+    QThreadPool indexMutationPool_;
+    std::vector<QFuture<bool>> indexBuildFutures_;
     QApplication& app_;
     SingleInstanceServer* instanceServer_ = nullptr;
     DaemonClient* daemonClient_ = nullptr;
@@ -191,9 +222,16 @@ private:
 
     // stable deviceIds currently queued/scanning
     QSet<QString> activeScanDeviceIds_;
+    QStringList queuedScanDeviceIds_;
 
     QSet<quint32> manualRefreshKnownDeviceRequestIds_;
     QSet<QString> liveUpdateIndexedDeviceIds_;
+    // Devices whose live stream was lost while their scan ran (another scan
+    // is owed once it finishes).
+    QSet<QString> overflowRescanDeviceIds_;
+    OverflowRescanBackoff overflowRescanBackoff_;
+    void requestOverflowRescan(const QString& deviceId);
+    QHash<QString,quint64> savedContentRevisions_;
 
     std::vector<BlockDevice> knownDevices_;
     bool hasReceivedKnownDevices_ = false;
@@ -202,19 +240,9 @@ private:
     QList<QPointer<MainWindow>> windows_;
     QTimer liveUpdateRefreshTimer_;
     QTimer liveMetadataRefreshTimer_;
-    QTimer dirtyIndexSaveQuietTimer_;
-    QTimer dirtyIndexSaveMaxTimer_;
     bool liveUpdateRefreshPausedDirty_ = false;
 
-    QSystemTrayIcon* trayIcon_ = nullptr;
-    QMenu* trayMenu_ = nullptr;
-    QAction* trayShowAction_ = nullptr;
-    QAction* trayHideAction_ = nullptr;
-    QAction* trayPreferencesAction_ = nullptr;
-    QAction* trayQuitAction_ = nullptr;
-    QList<QPointer<MainWindow>> trayHiddenWindows_;
     bool quittingExplicitly_ = false;
-    bool closeToTrayMessageShown_ = false;
 };
 
 #endif // KERYTHING_APPCONTROLLER_H

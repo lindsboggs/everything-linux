@@ -19,30 +19,19 @@ class Server : public QObject {
     Q_OBJECT
 
 public:
-    explicit Server(QObject* parent = nullptr);
+    explicit Server(QLocalSocket* appSocket, QObject* parent = nullptr);
 
 private:
-    static std::optional<gid_t> resolveSocketGroupId();
-    static bool prepareSocketDirectory(gid_t socketGroupId);
-    static bool applySocketPermissions(gid_t socketGroupId);
     static bool blockDeviceListsEqual(
         const std::vector<BlockDevice>& lhs,
         const std::vector<BlockDevice>& rhs
     );
-    bool listen();
-    bool listenFromSystemd();
-    bool listenStandalone();
-    void startIdleShutdownTimerIfIdle();
-    void stopIdleShutdownTimer();
     void addClientConnection(QLocalSocket* socket);
 
 private Q_SLOTS:
-    void onNewConnection();
-    void onSystemdSocketActivated();
     void onClientDisconnected(ClientConnection* connection);
     void scheduleKnownDevicesRefresh();
     void refreshKnownDevices();
-    void maybeShutdownAfterIdle();
 
 private:
     void broadcastKnownDevices(const std::vector<BlockDevice>& devices);
@@ -65,16 +54,13 @@ private:
     [[nodiscard]] QSet<QString> requestedLiveUpdateDeviceIds() const;
     [[nodiscard]] std::vector<BlockDevice> liveUpdateRequestedKnownDevices() const;
 
-    QLocalServer server_;
-    QSocketNotifier* systemdSocketNotifier_ = nullptr;
-    int systemdListenFd_ = -1;
     std::vector<ClientConnection*> clients_;
 
     DeviceChangeMonitor* deviceChangeMonitor_ = nullptr;
     LiveUpdateManager* liveUpdateManager_ = nullptr;
     QTimer knownDevicesRefreshTimer_;
-    QTimer idleShutdownTimer_;
     std::vector<BlockDevice> lastKnownDevices_;
+    bool liveUpdateWatchersDirty_ = false;
 };
 
 #endif //KERYTHINGD_SERVER_H

@@ -5,7 +5,6 @@
 #define KERYTHINGD_CLIENTCONNECTION_H
 
 #include "ScanJob.h"
-#include "SocketFramer.h"
 #include "Protocol.h"
 #include "ScannerWorker.h"
 #include "FileRecord.h"
@@ -77,12 +76,19 @@ private:
     void handleListKnownDevices(quint32 requestId);
     void handleSetLiveUpdateDevices(const QByteArray& payload);
 
-    bool sendFrame(Protocol::MessageType type, quint32 requestId, const QByteArray& payload) const;
+    bool sendFrame(
+        Protocol::MessageType type,
+        quint32 requestId,
+        const QByteArray& payload,
+        const ScanJob* job = nullptr
+    );
+    void failConnection();
+    void markScanSendFailed(quint32 requestId);
     QByteArray encodeFrame(Protocol::MessageType type, quint32 requestId, const QByteArray& payload) const;
     void cancelAllJobs();
 
     QPointer<QLocalSocket> socket_;
-    SocketFramer framer_;
+    QByteArray readBuffer_;
 
     QThread scanThread_;
     ScannerWorker* scannerWorker_ = nullptr;
@@ -90,6 +96,7 @@ private:
     QHash<quint32, std::shared_ptr<ScanJob>> activeJobs_;
     QStringList liveUpdateDeviceIds_;
     bool shuttingDown_ = false;
+    bool writeFailed_ = false;
 };
 
 #endif //KERYTHINGD_CLIENTCONNECTION_H

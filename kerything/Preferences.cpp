@@ -2,8 +2,10 @@
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
 
 #include "Preferences.h"
+#include "AppIdentity.h"
 
 #include <algorithm>
+#include <atomic>
 
 #include "SearchResultColumns.h"
 #include "DeviceCapabilities.h"
@@ -11,8 +13,83 @@
 Preferences::Preferences()
     : settings_(QStringLiteral("Reikooters"), QStringLiteral("Kerything"))
 {
+    initialize();
+}
+
+Preferences::Preferences(const QString& iniFilePath)
+    : settings_(iniFilePath, QSettings::IniFormat)
+{
+    initialize();
+}
+
+void Preferences::writeValue(const QString& key, const QVariant& value)
+{
+    if (settings_.contains(key)) {
+        // Values read back from the file are often strings ("true", "3");
+        // compare in the written type, as every reader converts them.
+        QVariant stored = settings_.value(key);
+        if (stored.metaType() != value.metaType() && value.isValid()) stored.convert(value.metaType());
+        if (stored == value) return;
+    }
+    settings_.setValue(key, value);
+    dirty_ = true;
+}
+
+void Preferences::removeValue(const QString& key)
+{
+    bool present = settings_.contains(key);
+    if (!present) { // a whole group, e.g. one filter's keys
+        settings_.beginGroup(key);
+        present = !settings_.allKeys().isEmpty();
+        settings_.endGroup();
+    }
+    if (!present) return;
+    settings_.remove(key);
+    dirty_ = true;
+}
+
+void Preferences::commit()
+{
+    if (batchDepth_ > 0 || !dirty_) return;
+    dirty_ = false;
+    settings_.sync();
+}
+
+void Preferences::initialize()
+{
+    const Batch batch(*this);
+    // Remove the private helper mounts recorded by older inventory code. That data
+    // only exists from before startup, so scan every key once per process, not on
+    // every Preferences construction.
+    static std::atomic_bool privateMountsCleaned{false};
+    if (!privateMountsCleaned.exchange(true)) for(const auto& key:settings_.allKeys()) {
+        if(key.endsWith("lastKnownMountPoints")) {
+            auto mounts=settings_.value(key).toStringList();const auto before=mounts;
+            mounts.removeIf([](const QString& path){return AppIdentity::isPrivateMount(path);});
+            if(mounts!=before)writeValue(key,mounts);
+        } else if(key.endsWith("lastKnownPrimaryMountPoint")&&AppIdentity::isPrivateMount(settings_.value(key).toString()))writeValue(key,QString());
+    }
     ensureDefaultSearchFilters();
     migrateDefaultSearchFilters();
+    if (!settings_.value("indexedDevices/filesystemUuidMigration", false).toBool()) {
+        // Migrate even absent drives using the UUID saved in phase-three preferences.
+        auto ids = deviceIds();
+        bool changed = false;
+        for (const auto& oldId : QStringList(ids)) {
+            auto pref = loadDevicePreference(oldId);
+            if (!oldId.startsWith("partuuid:") || pref.uuid.isEmpty()) continue;
+            const auto id = "uuid:" + pref.uuid.toLower();
+            if (!ids.contains(id)) {
+                pref.deviceId = id; pref.legacyDeviceId = oldId; pref.scanWhenUnmounted = false;
+                saveDevicePreference(pref); ids << id;
+            }
+            ids.removeAll(oldId); removeValue("indexedDevices/devices/" + oldId); changed = true;
+        }
+        if (changed) setDeviceIds(ids);
+        writeValue("indexedDevices/filesystemUuidMigration", true);
+        commit();
+    }
+
 }
 
 bool Preferences::autoRefreshResultsForLiveUpdates() const
@@ -25,8 +102,8 @@ bool Preferences::autoRefreshResultsForLiveUpdates() const
 
 void Preferences::setAutoRefreshResultsForLiveUpdates(bool enabled)
 {
-    settings_.setValue(QStringLiteral("liveUpdates/autoRefreshResults"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("liveUpdates/autoRefreshResults"), enabled);
+    commit();
 }
 
 bool Preferences::createNewWindowOnLaunch() const
@@ -39,8 +116,8 @@ bool Preferences::createNewWindowOnLaunch() const
 
 void Preferences::setCreateNewWindowOnLaunch(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/createNewWindowOnLaunch"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/createNewWindowOnLaunch"), enabled);
+    commit();
 }
 
 bool Preferences::carryFilterToNewWindows() const
@@ -53,8 +130,8 @@ bool Preferences::carryFilterToNewWindows() const
 
 void Preferences::setCarryFilterToNewWindows(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/carryFilterToNewWindows"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/carryFilterToNewWindows"), enabled);
+    commit();
 }
 
 bool Preferences::carrySearchOptionsToNewWindows() const
@@ -67,8 +144,8 @@ bool Preferences::carrySearchOptionsToNewWindows() const
 
 void Preferences::setCarrySearchOptionsToNewWindows(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/carrySearchOptionsToNewWindows"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/carrySearchOptionsToNewWindows"), enabled);
+    commit();
 }
 
 bool Preferences::carrySearchTextToNewWindows() const
@@ -81,8 +158,8 @@ bool Preferences::carrySearchTextToNewWindows() const
 
 void Preferences::setCarrySearchTextToNewWindows(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/carrySearchTextToNewWindows"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/carrySearchTextToNewWindows"), enabled);
+    commit();
 }
 
 bool Preferences::carryResultSortingToNewWindows() const
@@ -95,8 +172,8 @@ bool Preferences::carryResultSortingToNewWindows() const
 
 void Preferences::setCarryResultSortingToNewWindows(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/carryResultSortingToNewWindows"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/carryResultSortingToNewWindows"), enabled);
+    commit();
 }
 
 bool Preferences::carryWindowSizeAndColumnWidthsToNewWindows() const
@@ -109,59 +186,8 @@ bool Preferences::carryWindowSizeAndColumnWidthsToNewWindows() const
 
 void Preferences::setCarryWindowSizeToNewWindows(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/carryWindowSizeAndColumnWidthsToNewWindows"), enabled);
-    settings_.sync();
-}
-
-bool Preferences::showTrayIcon() const
-{
-    return closeToTray() ||
-           settings_.value(
-               QStringLiteral("ui/showTrayIcon"),
-               true
-           ).toBool();
-}
-
-void Preferences::setShowTrayIcon(bool enabled)
-{
-    settings_.setValue(
-        QStringLiteral("ui/showTrayIcon"),
-        enabled || closeToTray()
-    );
-    settings_.sync();
-}
-
-bool Preferences::closeToTray() const
-{
-    return settings_.value(
-        QStringLiteral("ui/closeToTray"),
-        true
-    ).toBool();
-}
-
-void Preferences::setCloseToTray(bool enabled)
-{
-    settings_.setValue(QStringLiteral("ui/closeToTray"), enabled);
-
-    if (enabled) {
-        settings_.setValue(QStringLiteral("ui/showTrayIcon"), true);
-    }
-
-    settings_.sync();
-}
-
-bool Preferences::showCloseToTrayNotification() const
-{
-    return settings_.value(
-        QStringLiteral("ui/showCloseToTrayNotification"),
-        true
-    ).toBool();
-}
-
-void Preferences::setShowCloseToTrayNotification(bool enabled)
-{
-    settings_.setValue(QStringLiteral("ui/showCloseToTrayNotification"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/carryWindowSizeAndColumnWidthsToNewWindows"), enabled);
+    commit();
 }
 
 bool Preferences::showFiltersDropdown() const
@@ -174,19 +200,8 @@ bool Preferences::showFiltersDropdown() const
 
 void Preferences::setShowFiltersDropdown(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/showFiltersDropdown"), enabled);
-    settings_.sync();
-}
-
-bool Preferences::showPreviewPane() const
-{
-    return settings_.value(QStringLiteral("ui/showPreviewPane"), false).toBool();
-}
-
-void Preferences::setShowPreviewPane(bool enabled)
-{
-    settings_.setValue(QStringLiteral("ui/showPreviewPane"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/showFiltersDropdown"), enabled);
+    commit();
 }
 
 int Preferences::defaultSortColumn() const
@@ -201,6 +216,8 @@ int Preferences::defaultSortColumn() const
         case SearchResultColumn::Path:
         case SearchResultColumn::Size:
         case SearchResultColumn::DateModified:
+        case SearchResultColumn::DateCreated:
+        case SearchResultColumn::Attributes:
             return column;
 
         default:
@@ -215,15 +232,17 @@ void Preferences::setDefaultSortColumn(int column)
         case SearchResultColumn::Path:
         case SearchResultColumn::Size:
         case SearchResultColumn::DateModified:
-            settings_.setValue(QStringLiteral("ui/defaultSortColumn"), column);
+        case SearchResultColumn::DateCreated:
+        case SearchResultColumn::Attributes:
+            writeValue(QStringLiteral("ui/defaultSortColumn"), column);
             break;
 
         default:
-            settings_.setValue(QStringLiteral("ui/defaultSortColumn"), SearchResultColumn::Name);
+            writeValue(QStringLiteral("ui/defaultSortColumn"), SearchResultColumn::Name);
             break;
     }
 
-    settings_.sync();
+    commit();
 }
 
 Qt::SortOrder Preferences::defaultSortOrder() const
@@ -240,7 +259,7 @@ Qt::SortOrder Preferences::defaultSortOrder() const
 
 void Preferences::setDefaultSortOrder(Qt::SortOrder order)
 {
-    settings_.setValue(
+    writeValue(
         QStringLiteral("ui/defaultSortOrder"),
         static_cast<int>(
             order == Qt::DescendingOrder
@@ -248,7 +267,7 @@ void Preferences::setDefaultSortOrder(Qt::SortOrder order)
                 : Qt::AscendingOrder
         )
     );
-    settings_.sync();
+    commit();
 }
 
 bool Preferences::sortDateDescendingFirst() const
@@ -261,8 +280,8 @@ bool Preferences::sortDateDescendingFirst() const
 
 void Preferences::setSortDateDescendingFirst(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/sortDateDescendingFirst"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/sortDateDescendingFirst"), enabled);
+    commit();
 }
 
 bool Preferences::sortSizeDescendingFirst() const
@@ -275,8 +294,8 @@ bool Preferences::sortSizeDescendingFirst() const
 
 void Preferences::setSortSizeDescendingFirst(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/sortSizeDescendingFirst"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/sortSizeDescendingFirst"), enabled);
+    commit();
 }
 
 bool Preferences::showInFileManagerOnPathDoubleClick() const
@@ -289,8 +308,8 @@ bool Preferences::showInFileManagerOnPathDoubleClick() const
 
 void Preferences::setShowInFileManagerOnPathDoubleClick(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/showInFileManagerOnPathDoubleClick"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/showInFileManagerOnPathDoubleClick"), enabled);
+    commit();
 }
 
 bool Preferences::showHighlightedSearchTerms() const
@@ -303,8 +322,8 @@ bool Preferences::showHighlightedSearchTerms() const
 
 void Preferences::setShowHighlightedSearchTerms(bool enabled)
 {
-    settings_.setValue(QStringLiteral("ui/showHighlightedSearchTerms"), enabled);
-    settings_.sync();
+    writeValue(QStringLiteral("ui/showHighlightedSearchTerms"), enabled);
+    commit();
 }
 
 bool Preferences::hasAnyIndexedDevicePreferences() const
@@ -351,8 +370,8 @@ bool Preferences::initialDeviceSelectionCompleted() const
 
 void Preferences::setInitialDeviceSelectionCompleted(bool completed)
 {
-    settings_.setValue(QStringLiteral("indexedDevices/initialSelectionCompleted"), completed);
-    settings_.sync();
+    writeValue(QStringLiteral("indexedDevices/initialSelectionCompleted"), completed);
+    commit();
 }
 
 void Preferences::setDeviceEnabled(const BlockDevice& blockDevice, bool enabled)
@@ -361,6 +380,7 @@ void Preferences::setDeviceEnabled(const BlockDevice& blockDevice, bool enabled)
         return;
     }
 
+    const Batch batch(*this);
     QStringList ids = deviceIds();
     if (!ids.contains(blockDevice.deviceId)) {
         ids << blockDevice.deviceId;
@@ -393,6 +413,7 @@ void Preferences::saveIndexedDevicePreference(const IndexedDevicePreference& pre
         return;
     }
 
+    const Batch batch(*this);
     QStringList ids = deviceIds();
     if (!ids.contains(preference.deviceId)) {
         ids << preference.deviceId;
@@ -405,6 +426,8 @@ void Preferences::saveIndexedDevicePreference(const IndexedDevicePreference& pre
 
 void Preferences::updateKnownDevices(const std::vector<BlockDevice>& blockDevices)
 {
+    // One settings rewrite for the whole device list, not one per drive.
+    const Batch batch(*this);
     QStringList ids = deviceIds();
 
     for (const BlockDevice& blockDevice : blockDevices) {
@@ -500,14 +523,15 @@ QStringList Preferences::deviceIds() const
 
 void Preferences::setDeviceIds(const QStringList& ids)
 {
-    settings_.setValue(QStringLiteral("indexedDevices/deviceIds"), ids);
-    settings_.sync();
+    writeValue(QStringLiteral("indexedDevices/deviceIds"), ids);
+    commit();
 }
 
 IndexedDevicePreference Preferences::loadDevicePreference(const QString& deviceId) const
 {
     IndexedDevicePreference preference;
     preference.deviceId = deviceId;
+    preference.legacyDeviceId = settings_.value(devicePreferenceKey(deviceId, "legacyDeviceId")).toString();
 
     preference.enabled = settings_.value(devicePreferenceKey(deviceId, QStringLiteral("enabled")), false).toBool();
     preference.displayName = settings_.value(devicePreferenceKey(deviceId, QStringLiteral("displayName"))).toString();
@@ -534,64 +558,35 @@ void Preferences::saveDevicePreference(const IndexedDevicePreference& preference
         return;
     }
 
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("enabled")), preference.enabled);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("displayName")), preference.displayName);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("fsType")), preference.fsType);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("uuid")), preference.uuid);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("partuuid")), preference.partuuid);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastKnownDevNode")), preference.lastKnownDevNode);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastKnownPrimaryMountPoint")), preference.lastKnownPrimaryMountPoint);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastKnownMountPoints")), preference.lastKnownMountPoints);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("scanWhenUnmounted")), preference.scanWhenUnmounted);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("showOfflineResults")), preference.showOfflineResults);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("liveUpdatesEnabled")), preference.liveUpdatesEnabled);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("saveIndexToDisk")), preference.saveIndexToDisk);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("refreshOnStartup")), preference.refreshOnStartup);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastSeenAt")), preference.lastSeenAt);
-    settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastIndexedAt")), preference.lastIndexedAt);
+    writeValue(devicePreferenceKey(preference.deviceId, "legacyDeviceId"), preference.legacyDeviceId);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("enabled")), preference.enabled);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("displayName")), preference.displayName);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("fsType")), preference.fsType);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("uuid")), preference.uuid);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("partuuid")), preference.partuuid);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastKnownDevNode")), preference.lastKnownDevNode);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastKnownPrimaryMountPoint")), preference.lastKnownPrimaryMountPoint);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastKnownMountPoints")), preference.lastKnownMountPoints);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("scanWhenUnmounted")), preference.scanWhenUnmounted);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("showOfflineResults")), preference.showOfflineResults);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("liveUpdatesEnabled")), preference.liveUpdatesEnabled);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("saveIndexToDisk")), preference.saveIndexToDisk);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("refreshOnStartup")), preference.refreshOnStartup);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastSeenAt")), preference.lastSeenAt);
+    writeValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastIndexedAt")), preference.lastIndexedAt);
 
-    settings_.sync();
+    commit();
 }
 
 std::vector<SearchFilterPreference> Preferences::defaultSearchFilters()
 {
     return {
-        SearchFilterPreference{
-            .id = QStringLiteral("audio"),
-            .name = QStringLiteral("Audio"),
-            .macro = QStringLiteral("audio"),
-            .query = QStringLiteral("ext:aac;aif;aifc;aiff;au;flac;m3u;m3u8;m4a;m4b;mid;midi;mka;mp2;mp3;mpa;pls;ogg;opus;ra;rmi;voc;wav;wma;xspf"),
-        },
-        SearchFilterPreference{
-            .id = QStringLiteral("images"),
-            .name = QStringLiteral("Images"),
-            .macro = QStringLiteral("image"),
-            .query = QStringLiteral("ext:ani;apng;avif;bmp;cur;gif;heic;heif;ico;jpe;jpeg;jpg;jxl;pcx;png;psd;svg;tga;tif;tiff;webp;wmf;xcf"),
-        },
-        SearchFilterPreference{
-            .id = QStringLiteral("videos"),
-            .name = QStringLiteral("Videos"),
-            .macro = QStringLiteral("video"),
-            .query = QStringLiteral("ext:3g2;3gp;asf;avi;divx;f4v;flv;m2t;m2ts;m2v;m4v;mkv;mov;mp2v;mp4;mpe;mpeg;mpg;mpv;mts;ogm;ogv;qt;rm;rmvb;ts;vob;webm;wmv"),
-        },
-        SearchFilterPreference{
-            .id = QStringLiteral("documents"),
-            .name = QStringLiteral("Documents"),
-            .macro = QStringLiteral("doc"),
-            .query = QStringLiteral("ext:chm;csv;djvu;doc;docm;docx;dot;dotm;dotx;epub;fb2;htm;html;log;md;mht;mhtml;odg;odp;ods;odt;ott;pages;pdf;pot;potm;potx;pps;ppsm;ppsx;ppt;pptm;pptx;rst;rtf;tex;txt;wpd;wps;xls;xlsb;xlsm;xlsx;xlt;xltm;xltx;xml"),
-        },
-        SearchFilterPreference{
-            .id = QStringLiteral("archives"),
-            .name = QStringLiteral("Archives"),
-            .macro = QStringLiteral("archive"),
-            .query = QStringLiteral("ext:7z;appimage;bz2;cab;deb;gz;iso;jar;lz;lz4;lzma;pkg;rar;rpm;squashfs;tar;tbz2;tgz;tlz;txz;war;xar;xz;zip;zst"),
-        },
-        SearchFilterPreference{
-            .id = QStringLiteral("code"),
-            .name = QStringLiteral("Code"),
-            .macro = QStringLiteral("code"),
-            .query = QStringLiteral("ext:asm;bash;c;cc;cpp;cs;css;cxx;dart;el;fish;go;gradle;groovy;h;hh;hpp;hxx;ini;ipynb;java;js;jsx;kt;kts;lua;m;mm;make;mk;php;pl;pm;py;rb;rs;scala;scss;sh;sql;svelte;swift;ts;tsx;vim;vue;xml;yaml;yml;zig"),
-        },
+        {QStringLiteral("audio"),QStringLiteral("Audio"),QStringLiteral("audio"),QStringLiteral("ext:aac;ac3;adt;adts;aif;aifc;aiff;amr;ape;au;cda;dts;ec3;fla;flac;lpcm;m1a;m2a;m3u;m3u8;m4a;m4b;m4p;mid;midi;mka;mp2;mp3;mpa;mpc;oga;ogg;opus;ra;rmi;snd;wav;wax;weba;wma")},
+        {QStringLiteral("archives"),QStringLiteral("Archives"),QStringLiteral("zip"),QStringLiteral("ext:7z;ace;arj;bz2;cab;gz;gzip;jar;r00;r01;r02;r03;r04;r05;r06;r07;r08;r09;r10;r11;r12;r13;r14;r15;r16;r17;r18;r19;r20;r21;r22;r23;r24;r25;r26;r27;r28;r29;rar;tar;tbz2;tgz;txz;tzst;wmz;wsx;xz;z;zip;zst")},
+        {QStringLiteral("documents"),QStringLiteral("Documents"),QStringLiteral("doc"),QStringLiteral("ext:asm;asmx;aspx;c;cc;cdxml;chm;cpp;cs;css;csv;cxx;def;diz;doc;docm;docx;dot;dotm;dotx;efu;epub;h;hpp;hta;htm;html;hxx;inc;ini;java;js;json;lua;md;mht;mhtml;mobi;nvr;odp;ods;odt;pdf;php;php3;pl;plg;potm;potx;ppam;pps;ppsm;ppsx;ppt;pptm;pptx;ps1xml;pssc;pub;py;rtf;sed;shtml;sldm;sldx;sql;text;thmx;tsv;txt;vb;vsd;wpd;wps;wri;x;xlam;xls;xlsb;xlsm;xlsx;xltm;xltx;xml;xsl")},
+        {QStringLiteral("programs"),QStringLiteral("Programs"),QStringLiteral("exe"),QStringLiteral("ext:appimage;sh;run;bin;exe;msi")},
+        {QStringLiteral("images"),QStringLiteral("Images"),QStringLiteral("image"),QStringLiteral("ext:3fr;ani;apng;ari;arw;avci;avcs;avif;avifs;bay;bmp;bpg;cap;cr2;cr3;crw;cur;dcr;dcs;dds;dib;dng;drf;eip;emf;erf;fff;gif;heic;heics;heif;heifs;hif;ico;iiq;jfi;jfif;jif;jpe;jpeg;jpg;jxl;jxr;k25;kdc;mef;mos;mrw;nef;nrw;orf;ori;pcx;pef;png;psb;psd;ptx;pxn;raf;raw;rle;rw2;rwl;sr2;srf;srw;svg;tga;tif;tiff;wdp;webp;wmf;x3f")},
+        {QStringLiteral("videos"),QStringLiteral("Videos"),QStringLiteral("video"),QStringLiteral("ext:3g2;3gp;3gp2;3gpp;amv;asf;asx;avi;bdmv;bik;d2v;divx;drc;dsa;dsm;dss;dsv;dvr-ms;evo;f4v;flc;fli;flic;flv;hdmov;ifo;ivf;m1v;m2p;m2t;m2ts;m2v;m4v;mkv;mod;mov;mp2v;mp4;mp4v;mpe;mpeg;mpg;mpls;mpv2;mpv4;mts;ogm;ogv;ogx;pss;pva;qt;ram;ratdvd;rm;rmm;rmvb;roq;rpm;smil;smk;swf;tod;tp;tpr;ts;tts;uvu;vob;vp6;webm;wm;wmp;wmv;wmx;wvx")}
     };
 }
 
@@ -613,7 +608,7 @@ void Preferences::ensureDefaultSearchFilters()
 
 void Preferences::migrateDefaultSearchFilters()
 {
-    static constexpr int CurrentDefaultFilterMigrationVersion = 2;
+    static constexpr int CurrentDefaultFilterMigrationVersion = 3;
 
     const int migrationVersion = settings_.value(
         QStringLiteral("searchFilters/defaultsMigrationVersion"),
@@ -669,13 +664,40 @@ void Preferences::migrateDefaultSearchFilters()
         }
     }
 
+    if (migrationVersion < 3) {
+        for (auto &filter:filters) if (filter.id == "audio" && filter.macro == "audio" && filter.query == "ext:aac;aif;aifc;aiff;au;flac;m3u;m3u8;m4a;m4b;mid;midi;mka;mp2;mp3;mpa;pls;ogg;opus;ra;rmi;voc;wav;wma;xspf") {
+            auto it=std::ranges::find_if(defaults,[&](const auto &d) {return d.id==filter.id;});
+            if(it!=defaults.end())filter=*it;
+        }
+        for (auto &filter:filters) if (filter.id == "images" && filter.macro == "image" && filter.query == "ext:ani;apng;avif;bmp;cur;gif;heic;heif;ico;jpe;jpeg;jpg;jxl;pcx;png;psd;svg;tga;tif;tiff;webp;wmf;xcf") {
+            auto it=std::ranges::find_if(defaults,[&](const auto &d) {return d.id==filter.id;});
+            if(it!=defaults.end())filter=*it;
+        }
+        for (auto &filter:filters) if (filter.id == "videos" && filter.macro == "video" && filter.query == "ext:3g2;3gp;asf;avi;divx;f4v;flv;m2t;m2ts;m2v;m4v;mkv;mov;mp2v;mp4;mpe;mpeg;mpg;mpv;mts;ogm;ogv;qt;rm;rmvb;ts;vob;webm;wmv") {
+            auto it=std::ranges::find_if(defaults,[&](const auto &d) {return d.id==filter.id;});
+            if(it!=defaults.end())filter=*it;
+        }
+        for (auto &filter:filters) if (filter.id == "documents" && filter.macro == "doc" && filter.query == "ext:chm;csv;djvu;doc;docm;docx;dot;dotm;dotx;epub;fb2;htm;html;log;md;mht;mhtml;odg;odp;ods;odt;ott;pages;pdf;pot;potm;potx;pps;ppsm;ppsx;ppt;pptm;pptx;rst;rtf;tex;txt;wpd;wps;xls;xlsb;xlsm;xlsx;xlt;xltm;xltx;xml") {
+            auto it=std::ranges::find_if(defaults,[&](const auto &d) {return d.id==filter.id;});
+            if(it!=defaults.end())filter=*it;
+        }
+        for (auto &filter:filters) if (filter.id == "archives" && filter.macro == "archive" && filter.query == "ext:7z;appimage;bz2;cab;deb;gz;iso;jar;lz;lz4;lzma;pkg;rar;rpm;squashfs;tar;tbz2;tgz;tlz;txz;war;xar;xz;zip;zst") {
+            auto it=std::ranges::find_if(defaults,[&](const auto &d) {return d.id==filter.id;});
+            if(it!=defaults.end())filter=*it;
+        }
+        for (const auto &def : defaults) {
+            if (std::ranges::none_of(filters,[&](const auto &f) { return f.macro == def.macro; })) {
+                auto added = def; added.id = "phase3-"+def.id; filters.push_back(added);
+            }
+        }
+    }
     saveSearchFilters(filters);
 
-    settings_.setValue(
+    writeValue(
         QStringLiteral("searchFilters/defaultsMigrationVersion"),
         CurrentDefaultFilterMigrationVersion
     );
-    settings_.sync();
+    commit();
 }
 
 std::vector<SearchFilterPreference> Preferences::searchFilters() const
@@ -706,11 +728,8 @@ std::vector<SearchFilterPreference> Preferences::searchFilters() const
 
 void Preferences::saveSearchFilters(const std::vector<SearchFilterPreference>& filters)
 {
+    const Batch batch(*this);
     const QStringList oldIds = settings_.value(QStringLiteral("searchFilters/filterIds")).toStringList();
-
-    for (const QString& oldId : oldIds) {
-        settings_.remove(QStringLiteral("searchFilters/filters/%1").arg(oldId));
-    }
 
     QStringList ids;
     QStringList macros;
@@ -739,13 +758,21 @@ void Preferences::saveSearchFilters(const std::vector<SearchFilterPreference>& f
         }
 
         ids << id;
-        settings_.setValue(searchFilterKey(id, QStringLiteral("name")), name);
-        settings_.setValue(searchFilterKey(id, QStringLiteral("macro")), macro);
-        settings_.setValue(searchFilterKey(id, QStringLiteral("query")), query);
+        writeValue(searchFilterKey(id, QStringLiteral("name")), name);
+        writeValue(searchFilterKey(id, QStringLiteral("macro")), macro);
+        writeValue(searchFilterKey(id, QStringLiteral("query")), query);
     }
 
-    settings_.setValue(QStringLiteral("searchFilters/filterIds"), ids);
-    settings_.sync();
+    // Kept filters were rewritten in place (unchanged values skipped); only
+    // filters that are gone lose their keys.
+    for (const QString& oldId : oldIds) {
+        if (!ids.contains(oldId)) {
+            removeValue(QStringLiteral("searchFilters/filters/%1").arg(oldId));
+        }
+    }
+
+    writeValue(QStringLiteral("searchFilters/filterIds"), ids);
+    commit();
 }
 
 void Preferences::restoreDefaultSearchFilters()
@@ -769,4 +796,122 @@ void Preferences::restoreDefaultSearchFilters()
     }
 
     saveSearchFilters(filters);
+}
+bool Preferences::searchOption(const QString &name) const {
+    return settings_.value("search/"+name, false).toBool();
+}
+void Preferences::setSearchOption(const QString &name, bool value) {
+    writeValue("search/"+name,value); commit();
+}
+IndexPolicy Preferences::indexPolicy() const {
+    IndexPolicy p;
+    p.includeHidden = settings_.value("index/includeHidden",true).toBool();
+    p.includeSystem = settings_.value("index/includeSystem",true).toBool();
+    p.excludedFolders = settings_.value("index/excludedFolders").toStringList();
+    p.systemFolders = settings_.value("index/systemFolders",IndexPolicy::defaultSystemFolders()).toStringList();
+    return p;
+}
+void Preferences::setIndexPolicy(const IndexPolicy &p) {
+    writeValue("index/includeHidden",p.includeHidden);
+    writeValue("index/includeSystem",p.includeSystem);
+    writeValue("index/excludedFolders",p.excludedFolders);
+    writeValue("index/systemFolders",p.systemFolders); commit();
+}
+
+std::vector<BookmarkPreference> Preferences::bookmarks() const {
+    std::vector<BookmarkPreference> out;
+    for (const auto& value : settings_.value("bookmarks/items").toList()) {
+        const auto m = value.toMap();
+        BookmarkPreference b;
+        b.id = m.value("id").toString();
+        b.name = m.value("name").toString();
+        b.query = m.value("query").toString();
+        b.kind = m.value("kind").toString();
+        b.sortColumn = std::clamp(m.value("column").toInt(), 0, SearchResultColumn::Count - 1);
+        b.sortOrder = m.value("order").toInt() == 1 ? 1 : 0;
+        b.grid = m.value("grid").toBool();
+        b.thumbnailSize = m.value("size", 128).toInt();
+        b.filterId = m.value("filterId").toString();
+        b.filterName = m.value("filterName").toString();
+        b.filterQuery = m.value("filterQuery").toString();
+        b.macro = m.value("macro").toString();
+        b.hasSearchOptions = m.value("hasSearchOptions", false).toBool();
+        b.matchCase = m.value("matchCase", false).toBool();
+        b.matchPath = m.value("matchPath", false).toBool();
+        b.wholeWord = m.value("wholeWord", false).toBool();
+        b.regex = m.value("regex", false).toBool();
+        b.ignoreAccents = m.value("ignoreAccents", false).toBool();
+        b.searchContent = m.value("searchContent", false).toBool();
+        b.columnState = m.value("columnState").toByteArray();
+        out.push_back(std::move(b));
+    }
+    return out;
+}
+void Preferences::saveBookmarks(const std::vector<BookmarkPreference>& bookmarks) {
+    QVariantList list;
+    for (const auto& b : bookmarks) list << QVariantMap{{"id",b.id},{"name",b.name},{"query",b.query},{"kind",b.kind},
+        {"column",b.sortColumn},{"order",b.sortOrder},{"grid",b.grid},{"size",b.thumbnailSize},
+        {"filterId",b.filterId},{"filterName",b.filterName},{"filterQuery",b.filterQuery},
+        {"macro",b.macro},{"hasSearchOptions",b.hasSearchOptions},{"matchCase",b.matchCase},
+        {"matchPath",b.matchPath},{"wholeWord",b.wholeWord},{"regex",b.regex},
+        {"ignoreAccents",b.ignoreAccents},{"searchContent",b.searchContent},{"columnState",b.columnState}};
+    writeValue("bookmarks/items", list); commit();
+}
+
+bool Preferences::searchHistoryEnabled() const {
+    return settings_.value("searchHistory/enabled", false).toBool();
+}
+void Preferences::setSearchHistoryEnabled(bool enabled) {
+    writeValue("searchHistory/enabled", enabled); commit();
+}
+QStringList Preferences::searchHistory() const {
+    auto items = settings_.value("searchHistory/items").toStringList();
+    items.removeAll(QString());
+    if (items.size() > MaxSearchHistoryEntries) items.resize(MaxSearchHistoryEntries);
+    return items;
+}
+bool Preferences::addSearchHistoryEntry(const QString& query) {
+    const QString entry = query.trimmed();
+    if (entry.isEmpty() || !searchHistoryEnabled()) return false;
+    auto items = searchHistory();
+    if (!items.isEmpty() && items.front() == entry) return false;
+    items.removeAll(entry);
+    items.prepend(entry);
+    if (items.size() > MaxSearchHistoryEntries) items.resize(MaxSearchHistoryEntries);
+    writeValue("searchHistory/items", items); commit();
+    return true;
+}
+void Preferences::clearSearchHistory() {
+    removeValue("searchHistory/items"); commit();
+}
+
+void Preferences::forgetDevice(const QString& id) {
+    // Keep the preference disabled, so discovery cannot re-enable a forgotten drive.
+    auto preference = loadDevicePreference(id);
+    preference.enabled = false;
+    saveIndexedDevicePreference(preference);
+}
+
+WindowPreference Preferences::windowState() const
+{
+    return {
+        .geometry = settings_.value("ui/windowGeometry").toByteArray(),
+        .columns = settings_.value("ui/columnState").toByteArray(),
+        .sortColumn = std::clamp(settings_.value("ui/lastSortColumn", defaultSortColumn()).toInt(), 0, SearchResultColumn::Count - 1),
+        .sortOrder = settings_.value("ui/lastSortOrder", int(defaultSortOrder())).toInt() == int(Qt::DescendingOrder)
+            ? Qt::DescendingOrder : Qt::AscendingOrder,
+        .grid = settings_.value("ui/thumbnailGrid", false).toBool(),
+        .thumbnailSize = settings_.value("ui/thumbnailSize", 128).toInt(),
+    };
+}
+
+void Preferences::saveWindowState(const WindowPreference& state)
+{
+    writeValue("ui/windowGeometry", state.geometry);
+    writeValue("ui/columnState", state.columns);
+    writeValue("ui/lastSortColumn", state.sortColumn);
+    writeValue("ui/lastSortOrder", int(state.sortOrder));
+    writeValue("ui/thumbnailGrid", state.grid);
+    writeValue("ui/thumbnailSize", state.thumbnailSize);
+    commit();
 }

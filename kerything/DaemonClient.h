@@ -8,6 +8,8 @@
 
 #include <QHash>
 #include <QLocalSocket>
+#include <QLocalServer>
+#include <QProcess>
 #include <QObject>
 #include <QQueue>
 #include <QStringList>
@@ -77,7 +79,6 @@ Q_SIGNALS:
     );
 
 private Q_SLOTS:
-    void tryConnect();
     void onConnected();
     void onDisconnected();
     void onReadyRead();
@@ -93,7 +94,6 @@ private:
     void resetConnectionState();
     void setConnectedState(bool connected);
     void setReadyState(bool ready);
-    void scheduleReconnect();
 
     void handleMessage(const Protocol::MessageHeader& header, const QByteArray& payload);
     void handleReadyMessage(const Protocol::MessageHeader& header, const QByteArray& payload);
@@ -111,9 +111,10 @@ private:
     void handleErrorMessage(const Protocol::MessageHeader& header, const QByteArray& payload);
 
     AppController* controller_ = nullptr;
-    QLocalSocket socket_;
+    QLocalSocket* socket_ = nullptr;
+    QLocalServer rendezvous_;
+    QProcess helper_;
     SocketFramer framer_;
-    QTimer reconnectTimer_;
     bool connected_ = false;
     bool ready_ = false;
     bool shuttingDown_ = false;

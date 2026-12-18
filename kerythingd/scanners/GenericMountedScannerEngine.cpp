@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
+// Modified 2026-11-13 for Everything for Linux: compact search and filesystem metadata.
 
 #include "GenericMountedScannerEngine.h"
 
@@ -17,9 +18,14 @@
 #include <vector>
 
 #include <linux/limits.h>
+#include <linux/msdos_fs.h>
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+#include <linux/stat.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <QFile>
@@ -36,6 +42,7 @@ constexpr uint32_t kInvalidRecordIndex = 0xFFFFFFFF;
 constexpr uint64_t kProgressEvery = 4096;
 constexpr std::size_t kGetdentsBufferSize = 256 * 1024;
 
+bool fatalIo(int error){return error==EIO||error==ENODEV||error==ENXIO||error==ESTALE||error==ENOTCONN;}
 struct LinuxDirent64 {
     ino64_t d_ino;
     off64_t d_off;
@@ -95,6 +102,7 @@ struct StreamState {
         std::string_view name,
         uint64_t size,
         uint64_t modificationTime,
+        uint32_t creationTime,
         uint8_t flags,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk
@@ -121,6 +129,7 @@ struct StreamState {
         record.parentRecordIdx = kInvalidRecordIndex;
         record.size = size;
         record.modificationTime = modificationTime;
+        record.creationTime = creationTime;
         record.nameOffset = totalStringPoolLength + static_cast<uint32_t>(stringPool.size());
         record.nameLen = static_cast<uint16_t>(name.size());
         record.flags = flags;
@@ -256,7 +265,59 @@ uint8_t flagsFromMode(mode_t mode)
         flags |= FileRecord_IsSymlink;
     }
 
+    if (!(mode & 0222)) flags |= FileRecord_IsReadOnly;
     return flags;
+}
+
+// FAT DOS attributes are independent of dot names and mount-synthesized modes.
+// Open metadata-only (no content reads), and reject replacement/mount races.
+void addFatAttributes(int dirFd, const char* name, const struct stat& st, uint8_t& flags)
+{
+    constexpr uint8_t nativeBits = FileRecord_IsHidden | FileRecord_IsSystem | FileRecord_IsReadOnly;
+    flags &= ~nativeBits;
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return;
+    const int fd = ::openat(dirFd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat check {};
+    struct statfs fs {};
+    uint32_t attributes = 0;
+    if (::fstat(fd, &check) == 0 && check.st_dev == st.st_dev && check.st_ino == st.st_ino &&
+        (check.st_mode & S_IFMT) == (st.st_mode & S_IFMT) &&
+        ::fstatfs(fd, &fs) == 0 && fs.f_type == MSDOS_SUPER_MAGIC &&
+        ::ioctl(fd, FAT_IOCTL_GET_ATTRIBUTES, &attributes) == 0) {
+        flags |= ((attributes & ATTR_RO) ? FileRecord_IsReadOnly : 0) |
+                 ((attributes & ATTR_HIDDEN) ? FileRecord_IsHidden : 0) |
+                 ((attributes & ATTR_SYS) ? FileRecord_IsSystem : 0);
+    }
+    ::close(fd);
+}
+
+// statx exposes birth time and immutable attributes without opening each file.
+// Retry with fstatat on older/unsupported kernels/filesystems; never use ctime
+// (inode metadata-change time) as creation time.
+bool readMetadata(int dirFd, const char* name, struct stat& st,
+                  uint32_t& created, uint8_t& attributes, bool nativeFat)
+{
+    struct statx sx {};
+    if (::statx(dirFd, name, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
+                STATX_BASIC_STATS | STATX_BTIME, &sx) == 0) {
+        st.st_ino = sx.stx_ino;
+        st.st_mode = sx.stx_mode;
+        st.st_size = sx.stx_size;
+        st.st_dev = makedev(sx.stx_dev_major, sx.stx_dev_minor);
+        st.st_mtim.tv_sec = sx.stx_mtime.tv_sec;
+        created = (sx.stx_mask & STATX_BTIME) ? fileRecordCreationTime(sx.stx_btime.tv_sec) : 0;
+        attributes = flagsFromMode(st.st_mode);
+        if (sx.stx_attributes_mask & sx.stx_attributes & STATX_ATTR_IMMUTABLE) {
+            attributes |= FileRecord_IsReadOnly;
+        }
+    } else {
+        if (::fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return false;
+        created = 0;
+        attributes = flagsFromMode(st.st_mode);
+    }
+    if (nativeFat) addFatAttributes(dirFd, name, st, attributes);
+    return true;
 }
 
 uint64_t mtimeSecondsFromStat(const struct stat& st)
@@ -322,8 +383,18 @@ bool scanMountedDevice(
     const QByteArray encodedMountPoint = QFile::encodeName(primaryMountPoint);
     const std::string rootPath = normalizePath(encodedMountPoint.constData());
 
+    struct statfs rootFs {};
+    if (::statfs(rootPath.c_str(), &rootFs) != 0) {
+        reportError(onError, QStringLiteral("statfs failed for mount point %1: %2")
+            .arg(primaryMountPoint, QString::fromLocal8Bit(std::strerror(errno))));
+        return false;
+    }
+    const bool nativeFat = rootFs.f_type == MSDOS_SUPER_MAGIC;
+
     struct stat rootStat {};
-    if (::lstat(rootPath.c_str(), &rootStat) != 0) {
+    uint32_t rootCreationTime = 0;
+    uint8_t rootFlags = 0;
+    if (!readMetadata(AT_FDCWD, rootPath.c_str(), rootStat, rootCreationTime, rootFlags, nativeFat)) {
         reportError(
             onError,
             QStringLiteral("lstat failed for mount point %1: %2")
@@ -337,6 +408,7 @@ bool scanMountedDevice(
         return false;
     }
 
+    if (!ScannerHelper::scanPolicy.pathAllowed(QString::fromStdString(rootPath),primaryMountPoint,nativeFat)) return true;
     const dev_t rootDev = rootStat.st_dev;
     const uint64_t rootInode = static_cast<uint64_t>(rootStat.st_ino);
     const auto nestedMountPoints = nestedMountPointsForRoot(rootPath);
@@ -351,7 +423,8 @@ bool scanMountedDevice(
             std::string_view{},
             0,
             mtimeSecondsFromStat(rootStat),
-            FileRecord_IsDir,
+            rootCreationTime,
+            rootFlags,
             onFileRecordChunk,
             onStringPoolChunk)) {
         return false;
@@ -384,6 +457,7 @@ bool scanMountedDevice(
 
         if (dirFd < 0) {
             ++stats.failedDirectoryOpens;
+            if(fatalIo(errno)){reportError(onError,QStringLiteral("Drive disappeared or returned an I/O error during scan"));return false;}
             continue;
         }
 
@@ -402,8 +476,9 @@ bool scanMountedDevice(
             ++stats.getdentsCalls;
 
             if (nread < 0) {
+                if(errno==EINTR)continue;
                 ++stats.getdentsFailures;
-                break;
+                reportError(onError,QStringLiteral("Directory read failed; previous index retained"));::close(dirFd);return false;
             }
 
             if (nread == 0) {
@@ -420,11 +495,15 @@ bool scanMountedDevice(
                 }
 
                 struct stat st {};
-                if (::fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                uint32_t creationTime = 0;
+                uint8_t flags = 0;
+                if (!readMetadata(dirFd, name, st, creationTime, flags, nativeFat)) {
                     ++stats.statFailures;
+                    if(fatalIo(errno)){reportError(onError,QStringLiteral("Drive I/O failed during scan"));::close(dirFd);return false;}
                     continue;
                 }
 
+                if (!nativeFat && name[0] == '.') flags |= FileRecord_IsHidden;
                 const bool isDirectory = S_ISDIR(st.st_mode);
 
                 /*
@@ -455,8 +534,10 @@ bool scanMountedDevice(
                     }
                 }
 
+                if (!ScannerHelper::scanPolicy.attributesAllowed(flags)) continue;
+                if (!ScannerHelper::scanPolicy.pathAllowed(QString::fromStdString(
+                        isDirectory ? absoluteChildPath : childPath(current.path,name)),primaryMountPoint,nativeFat)) continue;
                 const std::string_view nameView(name);
-                const uint8_t flags = flagsFromMode(st.st_mode);
 
                 if (!stream.addRecord(
                         static_cast<uint64_t>(st.st_ino),
@@ -464,6 +545,7 @@ bool scanMountedDevice(
                         nameView,
                         S_ISREG(st.st_mode) ? static_cast<uint64_t>(st.st_size) : 0,
                         mtimeSecondsFromStat(st),
+                        creationTime,
                         flags,
                         onFileRecordChunk,
                         onStringPoolChunk)) {
@@ -538,6 +620,10 @@ bool scanMountedDevice(
               << "\n";
 #endif
 
+    struct stat after{};
+    if(::lstat(rootPath.c_str(),&after)!=0||after.st_dev!=rootDev||quint64(after.st_ino)!=rootInode) {
+        reportError(onError,QStringLiteral("Mount changed during scan; previous index retained"));return false;
+    }
     return true;
 }
 
